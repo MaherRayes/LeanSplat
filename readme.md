@@ -38,7 +38,7 @@ The `GaussianSplatGlobalSettings` component provides scene-wide control over fea
 
 ## Compatibility
 
-- Unity 2022 is supported for native builds.
+- Switched to Unity 6 but Unity 2022 is supported for native builds (Requires manually adding the package).
 - WebGPU requires Unity 6 and the FFX sorter.
 - The original Radix sorter remains available on supported graphics APIs.
 
