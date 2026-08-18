@@ -1,7 +1,4 @@
-using System.Collections;
-using System.Collections.Generic;
 using UnityEngine;
-using UnityEngine.Rendering;
 
 namespace GaussianSplatting.Runtime
 {
@@ -26,6 +23,9 @@ namespace GaussianSplatting.Runtime
         public int m_GlobalSortNthFrame = 1;
 
         public SortMode m_SortMode;
+
+        [Header("Optimization")]
+        public bool m_EnableFrustumCulling = true;
 
         [Header("Global Sort Materials")]
         [SerializeField] Shader m_GlobalSplatsShader;

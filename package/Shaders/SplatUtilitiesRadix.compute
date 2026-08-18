@@ -16,6 +16,12 @@
 #pragma kernel CSScaleSelection
 #pragma kernel CSExportData
 #pragma kernel CSCopySplats
+#pragma kernel CSClearVisibleKeyCount
+#pragma kernel CSCullFrustum
+#pragma kernel CSBuildVisibleIndirectArgs
+#pragma kernel CSCalcDistancesVisible
+#pragma kernel CSCalcViewDataVisible
+#pragma kernel CSCalcDistancesVisibleGlobal
 
 // DeviceRadixSort
 #pragma multi_compile __ KEY_UINT KEY_INT KEY_FLOAT
@@ -27,6 +33,7 @@
 #pragma kernel Upsweep
 #pragma kernel Scan
 #pragma kernel Downsweep
+#pragma kernel BuildIndirectArgs
 
 // GPU sorting needs wave ops
 #pragma require wavebasic
@@ -50,6 +57,12 @@ uint _SplatSortDistancesGlobalMode;
 RWStructuredBuffer<uint> _SplatSortKeys;
 uint _SplatCount;
 
+RWByteAddressBuffer _VisibleKeyCount;
+RWStructuredBuffer<uint> _VisibleSplatKeys;
+
+RWByteAddressBuffer _GlobalVisibleKeyCount;
+uint _GlobalSplatOffset;
+
 // radix sort etc. friendly, see http://stereopsis.com/radix.html
 uint FloatToSortableUint(float f)
 {
@@ -68,6 +81,42 @@ void CSSetIndices (uint3 id : SV_DispatchThreadID)
     _SplatSortKeys[idx] = idx;
 }
 
+RWByteAddressBuffer _ArgsDispatchVisible;   // 3 uints: {x,y,z}
+RWByteAddressBuffer _ArgsDrawQuad;          // 5 uints: indexed draw args (6 indices)
+
+[numthreads(1, 1, 1)]
+void CSBuildVisibleIndirectArgs(uint3 id : SV_DispatchThreadID)
+{
+    uint n = _VisibleKeyCount.Load(0);
+    n = min(n, _SplatCount);
+    uint groupsX = (n + GROUP_SIZE - 1) / GROUP_SIZE;
+
+    _ArgsDispatchVisible.Store(0, groupsX);
+    _ArgsDispatchVisible.Store(4, 1);
+    _ArgsDispatchVisible.Store(8, 1);
+
+    // --- Indexed draw args layout ---
+    // [0] indexCountPerInstance
+    // [1] instanceCount
+    // [2] startIndexLocation
+    // [3] baseVertexLocation
+    // [4] startInstanceLocation
+
+    // Quad (6 indices)
+    _ArgsDrawQuad.Store(0, 6);
+    _ArgsDrawQuad.Store(4, n);
+    _ArgsDrawQuad.Store(8, 0);
+    _ArgsDrawQuad.Store(12, 0);
+    _ArgsDrawQuad.Store(16, 0);
+
+    // Cube (36 indices)
+    //_ArgsDrawCube.Store(0, 36);
+    //_ArgsDrawCube.Store(4, n);
+    //_ArgsDrawCube.Store(8, 0);
+    //_ArgsDrawCube.Store(12, 0);
+    //_ArgsDrawCube.Store(16, 0);
+}
+
 [numthreads(GROUP_SIZE,1,1)]
 void CSCalcDistances (uint3 id : SV_DispatchThreadID)
 {
@@ -81,6 +130,48 @@ void CSCalcDistances (uint3 id : SV_DispatchThreadID)
     pos = mul(_MatrixMV, float4(pos.xyz, 1)).xyz;
 
     _SplatSortDistances[idx + _SplatSortDistancesOffset] = FloatToSortableUint(pos.z);
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSCalcDistancesVisible(uint3 id : SV_DispatchThreadID)
+{
+    uint visibleSlot = id.x;
+
+    uint visibleCount = _VisibleKeyCount.Load(0);
+    visibleCount = min(visibleCount, _SplatCount);
+
+    if (visibleSlot >= visibleCount)
+        return;
+
+    uint splatIndex = _VisibleSplatKeys[visibleSlot];
+
+    float3 pos = LoadSplatPos(splatIndex);
+    pos = mul(_MatrixMV, float4(pos, 1)).xyz;
+
+    _SplatSortDistances[visibleSlot] =
+        FloatToSortableUint(pos.z);
+
+    // Initialize the sort payload for this visible element.
+    _SplatSortKeys[visibleSlot] = splatIndex;
+}
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSCalcDistancesVisibleGlobal(uint3 id : SV_DispatchThreadID)
+{
+    uint visibleSlot = id.x;
+    uint visibleCount = min(_VisibleKeyCount.Load(0), _SplatCount);
+    if (visibleSlot >= visibleCount)
+        return;
+
+    uint splatIndex = _VisibleSplatKeys[visibleSlot];
+    uint globalSlot;
+    _GlobalVisibleKeyCount.InterlockedAdd(0, 1, globalSlot);
+
+    float3 pos = LoadSplatPos(splatIndex);
+    pos = mul(_MatrixMV, float4(pos, 1)).xyz;
+
+    _SplatSortDistances[globalSlot] = FloatToSortableUint(pos.z);
+    _SplatSortKeys[globalSlot] = _GlobalSplatOffset + splatIndex;
 }
 
 RWStructuredBuffer<SplatViewData> _SplatViewData;
@@ -254,6 +345,160 @@ void CSCalcViewData (uint3 id : SV_DispatchThreadID)
     _SplatViewData[idx + _SplatViewDataOffset] = view;
 }
 
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSCalcViewDataVisible(uint3 id : SV_DispatchThreadID)
+{
+    uint visIdx = id.x;
+    uint n = _VisibleKeyCount.Load(0);
+    n = min(n, _SplatCount);
+    if (visIdx >= n) return;
+
+    uint idx = _VisibleSplatKeys[visIdx];
+    SplatData splat = LoadSplatData(idx);
+    SplatViewData view = (SplatViewData)0;
+
+    float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos, 1)).xyz;
+    float4 centerClipPos = mul(UNITY_MATRIX_VP, float4(centerWorldPos, 1));
+
+    half opacityScale = _SplatOpacityScale;
+    float splatScale = _SplatScale;
+
+    // deleted?
+    if (_SplatBitsValid)
+    {
+        uint wordIdx = idx / 32;
+        uint bitIdx = idx & 31;
+        uint wordVal = _SplatDeletedBits.Load(wordIdx * 4);
+        if (wordVal & (1u << bitIdx))
+            centerClipPos.w = 0;
+    }
+
+    // cutouts
+    if (IsSplatCut(splat.pos))
+        centerClipPos.w = 0;
+
+    view.pos = centerClipPos;
+    bool behindCam = centerClipPos.w <= 0;
+
+    if (!behindCam)
+    {
+        float4 boxRot = splat.rot;
+        float3 boxSize = splat.scale;
+        float3x3 splatRotScaleMat = CalcMatrixFromRotationScale(boxRot, boxSize);
+
+        float3 cov3d0, cov3d1;
+        CalcCovariance3D(splatRotScaleMat, cov3d0, cov3d1);
+
+        float splatScale2 = splatScale * splatScale;
+        cov3d0 *= splatScale2;
+        cov3d1 *= splatScale2;
+
+        float3 cov2d = CalcCovariance2D(
+            splat.pos, cov3d0, cov3d1, _MatrixMV, UNITY_MATRIX_P, _VecScreenParams);
+
+        DecomposeCovariance(cov2d, view.axis1, view.axis2);
+
+        float3 worldViewDir = _VecWorldSpaceCameraPos.xyz - centerWorldPos;
+        float3 objViewDir = mul((float3x3)_MatrixWorldToObject, worldViewDir);
+        objViewDir = normalize(objViewDir);
+
+        half4 col;
+        col.rgb = ShadeSH(splat.sh, objViewDir, _SHOrder, _SHOnly != 0);
+        col.a = min(splat.opacity * opacityScale, 65000);
+
+        view.color.x = (f32tof16(col.r) << 16) | f32tof16(col.g);
+        view.color.y = (f32tof16(col.b) << 16) | f32tof16(col.a);
+    }
+
+    _SplatViewData[idx + _SplatViewDataOffset] = view;
+}
+
+[numthreads(1, 1, 1)]
+void CSClearVisibleKeyCount(uint3 id : SV_DispatchThreadID)
+{
+    _VisibleKeyCount.Store(0, 0);
+}
+
+static const float kCullSigma = 2.0;
+static const float kCullMargin = 1.1;
+float _ObjectToWorldMaxAxisScale;
+
+[numthreads(GROUP_SIZE, 1, 1)]
+void CSCullFrustum(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    bool inRange = (idx < _SplatCount);
+    bool visible = false;
+
+    if (inRange)
+    {
+        visible = true;
+
+        // deleted?
+        if (_SplatBitsValid)
+        {
+            uint wordIdx = idx / 32;
+            uint bitIdx = idx & 31;
+            uint wordVal = _SplatDeletedBits.Load(wordIdx * 4);
+            if (wordVal & (1u << bitIdx))
+                visible = false;
+        }
+
+        // Load full splat (handles chunks + formats)
+        SplatData splat = LoadSplatData(idx);
+
+        // cutouts
+        if (visible && IsSplatCut(splat.pos))
+            visible = false;
+
+        if (visible)
+        {
+            float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos, 1)).xyz;
+            float4 clip = mul(UNITY_MATRIX_VP, float4(centerWorldPos, 1));
+
+            if (clip.w <= 0)
+            {
+                visible = false;
+            }
+            else
+            {
+                // Bounding sphere radius in world units (conservative)
+                float maxSc = max(splat.scale.x, max(splat.scale.y, splat.scale.z));
+                float rWorld = maxSc * _SplatScale * kCullSigma * _ObjectToWorldMaxAxisScale;
+
+                // Convert to clip padding (approx)
+                float padX = abs(UNITY_MATRIX_P[0][0]) * rWorld;
+                float padY = abs(UNITY_MATRIX_P[1][1]) * rWorld;
+
+                float m = max(kCullMargin, 1.0);
+                if (abs(clip.x) > (clip.w * m + padX) || abs(clip.y) > (clip.w * m + padY))
+                    visible = false;
+            }
+        }
+    }
+
+    // wave-compacted append
+    bool vote = inRange && visible;
+    uint waveCount = WaveActiveCountBits(vote);
+    uint wavePrefix = WavePrefixCountBits(vote);
+    uint base = 0;
+
+    if (WaveIsFirstLane() && waveCount > 0)
+    {
+        uint currCount;
+        _VisibleKeyCount.InterlockedAdd(0, waveCount, currCount);
+        base = currCount;
+    }
+
+    base = WaveReadLaneFirst(base);
+
+    if (vote)
+    {
+        uint outIdx = base + wavePrefix;
+        if (outIdx < _SplatCount)
+            _VisibleSplatKeys[outIdx] = idx;
+    }
+}
 
 RWByteAddressBuffer _DstBuffer;
 ByteAddressBuffer _SrcBuffer;

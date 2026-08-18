@@ -29,12 +29,13 @@ namespace GaussianSplatting.Runtime
         private LocalKeyword m_sortPairKeyword;
         private LocalKeyword m_vulkanKeyword;
 
-        public class SupportResourcesRadix : GpuSorting.SupportResources
+        public class SupportResourcesRadix : SupportResources
         {
             public GraphicsBuffer altBuffer;
             public GraphicsBuffer altPayloadBuffer;
             public GraphicsBuffer passHistBuffer;
             public GraphicsBuffer globalHistBuffer;
+            public GraphicsBuffer dispatchArgs;
 
             public static SupportResourcesRadix  Load(uint count)
             {
@@ -49,6 +50,7 @@ namespace GaussianSplatting.Runtime
                     altPayloadBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "DeviceRadixAltPayload" },
                     passHistBuffer = new GraphicsBuffer(target, (int)scratchBufferSize, 4) { name = "DeviceRadixPassHistogram" },
                     globalHistBuffer = new GraphicsBuffer(target, (int)reducedScratchBufferSize, 4) { name = "DeviceRadixGlobalHistogram" },
+                    dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, 4){ name = "DeviceRadixDispatchArgs" },
                 };
                 return resources;
             }
@@ -59,19 +61,22 @@ namespace GaussianSplatting.Runtime
                 altPayloadBuffer?.Dispose();
                 passHistBuffer?.Dispose();
                 globalHistBuffer?.Dispose();
+                dispatchArgs?.Dispose();
 
                 altBuffer = null;
                 altPayloadBuffer = null;
                 passHistBuffer = null;
                 globalHistBuffer = null;
+                dispatchArgs = null;
             }
         }
 
         readonly ComputeShader m_CS;
-        readonly int m_kernelInitDeviceRadixSort = -1;
-        readonly int m_kernelUpsweep = -1;
-        readonly int m_kernelScan = -1;
-        readonly int m_kernelDownsweep = -1;
+        readonly int m_KernelInitDeviceRadixSort = -1;
+        readonly int m_KernelUpsweep = -1;
+        readonly int m_KernelScan = -1;
+        readonly int m_KernelDownsweep = -1;
+        readonly int m_KernelBuildIndirectArgs = -1;
 
         readonly bool m_Valid;
 
@@ -82,22 +87,25 @@ namespace GaussianSplatting.Runtime
             m_CS = cs;
             if (cs)
             {
-                m_kernelInitDeviceRadixSort = cs.FindKernel("InitDeviceRadixSort");
-                m_kernelUpsweep = cs.FindKernel("Upsweep");
-                m_kernelScan = cs.FindKernel("Scan");
-                m_kernelDownsweep = cs.FindKernel("Downsweep");
+                m_KernelInitDeviceRadixSort = cs.FindKernel("InitDeviceRadixSort");
+                m_KernelUpsweep = cs.FindKernel("Upsweep");
+                m_KernelScan = cs.FindKernel("Scan");
+                m_KernelDownsweep = cs.FindKernel("Downsweep");
+                m_KernelBuildIndirectArgs = cs.FindKernel("BuildIndirectArgs");
             }
 
-            m_Valid = m_kernelInitDeviceRadixSort >= 0 &&
-                      m_kernelUpsweep >= 0 &&
-                      m_kernelScan >= 0 &&
-                      m_kernelDownsweep >= 0;
+            m_Valid = m_KernelInitDeviceRadixSort >= 0 &&
+                      m_KernelUpsweep >= 0 &&
+                      m_KernelScan >= 0 &&
+                      m_KernelDownsweep >= 0 &&
+                      m_KernelBuildIndirectArgs >= 0;
             if (m_Valid)
             {
-                if (!cs.IsSupported(m_kernelInitDeviceRadixSort) ||
-                    !cs.IsSupported(m_kernelUpsweep) ||
-                    !cs.IsSupported(m_kernelScan) ||
-                    !cs.IsSupported(m_kernelDownsweep))
+                if (!cs.IsSupported(m_KernelInitDeviceRadixSort) ||
+                    !cs.IsSupported(m_KernelUpsweep) ||
+                    !cs.IsSupported(m_KernelScan) ||
+                    !cs.IsSupported(m_KernelDownsweep) || 
+                    !cs.IsSupported(m_KernelBuildIndirectArgs))
                 {
                     m_Valid = false;
                 }
@@ -133,6 +141,7 @@ namespace GaussianSplatting.Runtime
             Assert.IsTrue(Valid);
 
             SupportResourcesRadix resources = args.resources as SupportResourcesRadix;
+            Assert.IsNotNull(resources);
 
             GraphicsBuffer srcKeyBuffer = args.inputKeys;
             GraphicsBuffer srcPayloadBuffer = args.inputValues;
@@ -146,22 +155,26 @@ namespace GaussianSplatting.Runtime
             // Setup overall constants
             cmd.SetComputeIntParam(m_CS, "e_numKeys", (int)constants.numKeys);
             cmd.SetComputeIntParam(m_CS, "e_threadBlocks", (int)constants.threadBlocks);
+            cmd.SetComputeIntParam(m_CS, "e_useGpuSortCount", 0);
 
             //Set statically located buffers
             //Upsweep
-            cmd.SetComputeBufferParam(m_CS, m_kernelUpsweep, "b_passHist", resources.passHistBuffer);
-            cmd.SetComputeBufferParam(m_CS, m_kernelUpsweep, "b_globalHist", resources.globalHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep, "b_passHist", resources.passHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep, "b_globalHist", resources.globalHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep, "b_sortCount", resources.dispatchArgs);
 
             //Scan
-            cmd.SetComputeBufferParam(m_CS, m_kernelScan, "b_passHist", resources.passHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelScan, "b_passHist", resources.passHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelScan, "b_dispatchArgs", resources.dispatchArgs);
 
             //Downsweep
-            cmd.SetComputeBufferParam(m_CS, m_kernelDownsweep, "b_passHist", resources.passHistBuffer);
-            cmd.SetComputeBufferParam(m_CS, m_kernelDownsweep, "b_globalHist", resources.globalHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_passHist", resources.passHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_globalHist", resources.globalHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_sortCount", resources.dispatchArgs);
 
             //Clear the global histogram
-            cmd.SetComputeBufferParam(m_CS, m_kernelInitDeviceRadixSort, "b_globalHist", resources.globalHistBuffer);
-            cmd.DispatchCompute(m_CS, m_kernelInitDeviceRadixSort, 1, 1, 1);
+            cmd.SetComputeBufferParam(m_CS, m_KernelInitDeviceRadixSort, "b_globalHist", resources.globalHistBuffer);
+            cmd.DispatchCompute(m_CS, m_KernelInitDeviceRadixSort, 1, 1, 1);
 
             // Execute the sort algorithm in 8-bit increments
             for (constants.radixShift = 0; constants.radixShift < 32; constants.radixShift += DEVICE_RADIX_SORT_BITS)
@@ -169,18 +182,86 @@ namespace GaussianSplatting.Runtime
                 cmd.SetComputeIntParam(m_CS, "e_radixShift", (int)constants.radixShift);
 
                 //Upsweep
-                cmd.SetComputeBufferParam(m_CS, m_kernelUpsweep, "b_sort", srcKeyBuffer);
-                cmd.DispatchCompute(m_CS, m_kernelUpsweep, (int)constants.threadBlocks, 1, 1);
+                cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep, "b_sort", srcKeyBuffer);
+                cmd.DispatchCompute(m_CS, m_KernelUpsweep, (int)constants.threadBlocks, 1, 1);
 
                 // Scan
-                cmd.DispatchCompute(m_CS, m_kernelScan, (int)DEVICE_RADIX_SORT_RADIX, 1, 1);
+                cmd.DispatchCompute(m_CS, m_KernelScan, (int)DEVICE_RADIX_SORT_RADIX, 1, 1);
 
                 // Downsweep
-                cmd.SetComputeBufferParam(m_CS, m_kernelDownsweep, "b_sort", srcKeyBuffer);
-                cmd.SetComputeBufferParam(m_CS, m_kernelDownsweep, "b_sortPayload", srcPayloadBuffer);
-                cmd.SetComputeBufferParam(m_CS, m_kernelDownsweep, "b_alt", dstKeyBuffer);
-                cmd.SetComputeBufferParam(m_CS, m_kernelDownsweep, "b_altPayload", dstPayloadBuffer);
-                cmd.DispatchCompute(m_CS, m_kernelDownsweep, (int)constants.threadBlocks, 1, 1);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_sort", srcKeyBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_sortPayload", srcPayloadBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_alt", dstKeyBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_altPayload", dstPayloadBuffer);
+                cmd.DispatchCompute(m_CS, m_KernelDownsweep, (int)constants.threadBlocks, 1, 1);
+
+                // Swap
+                (srcKeyBuffer, dstKeyBuffer) = (dstKeyBuffer, srcKeyBuffer);
+                (srcPayloadBuffer, dstPayloadBuffer) = (dstPayloadBuffer, srcPayloadBuffer);
+            }
+        }
+
+        public override void DispatchIndirect(CommandBuffer cmd, Args args, GraphicsBuffer sortCountBuffer)
+        {
+            Assert.IsTrue(Valid);
+
+            SupportResourcesRadix resources = args.resources as SupportResourcesRadix;
+            Assert.IsNotNull(resources);
+
+            GraphicsBuffer srcKeyBuffer = args.inputKeys;
+            GraphicsBuffer srcPayloadBuffer = args.inputValues;
+            GraphicsBuffer dstKeyBuffer = resources.altBuffer;
+            GraphicsBuffer dstPayloadBuffer = resources.altPayloadBuffer;
+
+            uint maxCount = args.count;
+            uint maxThreadBlocks = DivRoundUp(maxCount, DEVICE_RADIX_SORT_PARTITION_SIZE);
+
+            // Keep max width for histogram layout.
+            cmd.SetComputeIntParam(m_CS, "e_numKeys", (int)maxCount);
+            cmd.SetComputeIntParam(m_CS, "e_threadBlocks", (int)maxThreadBlocks);
+            cmd.SetComputeIntParam(m_CS, "e_useGpuSortCount", 1);
+
+            // Build indirect args on GPU
+            cmd.SetComputeBufferParam(m_CS, m_KernelBuildIndirectArgs, "b_sortCount", sortCountBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelBuildIndirectArgs, "b_dispatchArgs", resources.dispatchArgs);
+            cmd.DispatchCompute(m_CS, m_KernelBuildIndirectArgs, 1, 1, 1);
+
+            // Bind size buffers to the kernels
+            cmd.SetComputeBufferParam(m_CS, m_KernelScan, "b_dispatchArgs", resources.dispatchArgs);
+            cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep,   "b_sortCount", sortCountBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_sortCount", sortCountBuffer);
+
+            // Static buffers for sort kernels
+            cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep,   "b_passHist", resources.passHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep,   "b_globalHist", resources.globalHistBuffer);
+
+            cmd.SetComputeBufferParam(m_CS, m_KernelScan,      "b_passHist", resources.passHistBuffer);
+
+            cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_passHist", resources.passHistBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_globalHist", resources.globalHistBuffer);
+
+            // Clear global histogram
+            cmd.SetComputeBufferParam(m_CS, m_KernelInitDeviceRadixSort, "b_globalHist", resources.globalHistBuffer);
+            cmd.DispatchCompute(m_CS, m_KernelInitDeviceRadixSort, 1, 1, 1);
+
+            // Execute the sort algorithm in 8-bit increments
+            for (uint radixShift = 0; radixShift < 32; radixShift += DEVICE_RADIX_SORT_BITS)
+            {
+                cmd.SetComputeIntParam(m_CS, "e_radixShift", (int)radixShift);
+
+                // Upsweep (INDIRECT)
+                cmd.SetComputeBufferParam(m_CS, m_KernelUpsweep, "b_sort", srcKeyBuffer);
+                cmd.DispatchCompute(m_CS, m_KernelUpsweep, resources.dispatchArgs, 0);
+
+                // Scan (fixed 256 groups)
+                cmd.DispatchCompute(m_CS, m_KernelScan, (int)DEVICE_RADIX_SORT_RADIX, 1, 1);
+
+                // Downsweep (INDIRECT)
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_sort", srcKeyBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_sortPayload", srcPayloadBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_alt", dstKeyBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelDownsweep, "b_altPayload", dstPayloadBuffer);
+                cmd.DispatchCompute(m_CS, m_KernelDownsweep, resources.dispatchArgs, 0);
 
                 // Swap
                 (srcKeyBuffer, dstKeyBuffer) = (dstKeyBuffer, srcKeyBuffer);

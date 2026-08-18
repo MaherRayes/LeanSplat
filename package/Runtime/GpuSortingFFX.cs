@@ -1,4 +1,3 @@
-using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.Assertions;
 using UnityEngine.Rendering;
@@ -8,6 +7,9 @@ namespace GaussianSplatting.Runtime
     // GPU (uint key, uint payload) 8 bit-LSD radix sort, using reduce-then-scan
     // Copyright Thomas Smith 2023, MIT license
     // https://github.com/b0nes164/GPUSorting
+    // Original integration with GS Plugin by brendan-duncan
+    // https://github.com/brendan-duncan/UnityGaussianSplatting
+
 
     public class GpuSortingFFX : GpuSorting
     {
@@ -20,7 +22,10 @@ namespace GaussianSplatting.Runtime
         // but is very hardware class specific
         const uint FFX_PARALLELSORT_MAX_THREADGROUPS_TO_RUN = 800;
 
-        public class SupportResourcesFFX : GpuSorting.SupportResources
+        const int kIndirectConstantsSize = 32;
+        static readonly int s_IndirectConstantsID = Shader.PropertyToID("cbParallelSortIndirect");
+
+        public class SupportResourcesFFX : SupportResources
         {
             public GraphicsBuffer sortScratchBuffer;
             public GraphicsBuffer payloadScratchBuffer;
@@ -28,15 +33,18 @@ namespace GaussianSplatting.Runtime
             public GraphicsBuffer scratchBufferTemp;
             public GraphicsBuffer reducedScratchBuffer;
             public GraphicsBuffer reducedScratchBufferTemp;
+            public GraphicsBuffer dispatchArgs;
+            public GraphicsBuffer indirectConstantsWrite;
+            public GraphicsBuffer indirectConstantsRead;
 
             public static SupportResourcesFFX Load(uint count)
             {
-                uint BlockSize = FFX_PARALLELSORT_ELEMENTS_PER_THREAD * FFX_PARALLELSORT_THREADGROUP_SIZE;
-                uint NumBlocks = DivRoundUp(count, BlockSize);
-                uint NumReducedBlocks = DivRoundUp(NumBlocks, BlockSize);
+                uint blockSize = FFX_PARALLELSORT_ELEMENTS_PER_THREAD * FFX_PARALLELSORT_THREADGROUP_SIZE;
+                uint numBlocks = DivRoundUp(count, blockSize);
+                uint numReducedBlocks = DivRoundUp(numBlocks, blockSize);
 
-                uint scratchBufferSize = FFX_PARALLELSORT_SORT_BIN_COUNT * NumBlocks;
-                uint reduceScratchBufferSize = FFX_PARALLELSORT_SORT_BIN_COUNT * NumReducedBlocks;
+                uint scratchBufferSize = FFX_PARALLELSORT_SORT_BIN_COUNT * numBlocks;
+                uint reduceScratchBufferSize = FFX_PARALLELSORT_SORT_BIN_COUNT * numReducedBlocks;
 
                 var target = GraphicsBuffer.Target.Structured;
                 var resources = new SupportResourcesFFX
@@ -45,7 +53,11 @@ namespace GaussianSplatting.Runtime
                     payloadScratchBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "FfxSortPayloadScratch" },
                     scratchBuffer = new GraphicsBuffer(target | GraphicsBuffer.Target.CopySource, (int)scratchBufferSize, 4) { name = "FfxSortScratch" },
                     reducedScratchBuffer = new GraphicsBuffer(target | GraphicsBuffer.Target.CopySource, (int)reduceScratchBufferSize, 4) { name = "FfxSortReducedScratch" },
+                    dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 6, 4) { name = "FfxSortDispatchArgs" },
+                    indirectConstantsWrite = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, 8, 4) { name = "FfxSortIndirectConstants_WRITE" },
+                    indirectConstantsRead = new GraphicsBuffer(GraphicsBuffer.Target.Constant | GraphicsBuffer.Target.CopyDestination, 8, 4) { name = "FfxSortIndirectConstants_READ" },
                 };
+                resources.indirectConstantsRead.SetData(new uint[8]);
                 return resources;
             }
 
@@ -57,6 +69,9 @@ namespace GaussianSplatting.Runtime
                 scratchBufferTemp?.Dispose();
                 reducedScratchBuffer?.Dispose();
                 reducedScratchBufferTemp?.Dispose();
+                dispatchArgs?.Dispose();
+                indirectConstantsWrite?.Dispose();
+                indirectConstantsRead?.Dispose();
 
                 sortScratchBuffer = null;
                 payloadScratchBuffer = null;
@@ -64,6 +79,9 @@ namespace GaussianSplatting.Runtime
                 scratchBufferTemp = null;
                 reducedScratchBuffer = null;
                 reducedScratchBufferTemp = null;
+                dispatchArgs = null;
+                indirectConstantsWrite = null;
+                indirectConstantsRead = null;
             }
         }
 
@@ -73,6 +91,7 @@ namespace GaussianSplatting.Runtime
         readonly int m_KernelScan = -1;
         readonly int m_KernelScatter = -1;
         readonly int m_KernelSum = -1;
+        readonly int m_KernelBuildIndirectArgs = -1;
 
         readonly bool m_Valid;
 
@@ -88,153 +107,127 @@ namespace GaussianSplatting.Runtime
                 m_KernelScan = cs.FindKernel("FfxParallelSortScan");
                 m_KernelScatter = cs.FindKernel("FfxParallelSortScatter");
                 m_KernelSum = cs.FindKernel("FfxParallelSortCount");
+                m_KernelBuildIndirectArgs = cs.FindKernel("FfxBuildIndirectArgs");
             }
 
             m_Valid = m_KernelReduce >= 0 &&
                       m_KernelScanAdd >= 0 &&
                       m_KernelScan >= 0 &&
                       m_KernelScatter >= 0 &&
-                      m_KernelSum >= 0;
+                      m_KernelSum >= 0 &&
+                      m_KernelBuildIndirectArgs >= 0;
             if (m_Valid)
             {
                 if (!cs.IsSupported(m_KernelReduce) ||
                     !cs.IsSupported(m_KernelScanAdd) ||
                     !cs.IsSupported(m_KernelScan) ||
                     !cs.IsSupported(m_KernelScatter) ||
-                    !cs.IsSupported(m_KernelSum))
+                    !cs.IsSupported(m_KernelSum) ||
+                    !cs.IsSupported(m_KernelBuildIndirectArgs))
                 {
                     m_Valid = false;
                 }
             }
         }
 
-        struct SortConstants
+        readonly struct DispatchPlan
         {
-            public uint numKeys;                              // The number of keys to sort
-            public uint numBlocksPerThreadGroup;              // How many blocks of keys each thread group needs to process
-            public uint numThreadGroups;                      // How many thread groups are being run concurrently for sort
-            public uint numThreadGroupsWithAdditionalBlocks;  // How many thread groups need to process additional block data
-            public uint numReduceThreadgroupPerBin;           // How many thread groups are summed together for each reduced bin entry
-            public uint numScanValues;                        // How many values to perform scan prefix (+ add) on
-            public uint shift;                                // What bits are being sorted (4 bit increments)
-            public uint padding;                              // Padding - unused
+            public readonly GraphicsBuffer args;
+            public readonly int sortGroups;
+            public readonly int reduceGroups;
+
+            public bool indirect => args != null;
+
+            public DispatchPlan(int sortGroups, int reduceGroups)
+            {
+                args = null;
+                this.sortGroups = sortGroups;
+                this.reduceGroups = reduceGroups;
+            }
+
+            public DispatchPlan(GraphicsBuffer args)
+            {
+                this.args = args;
+                sortGroups = 0;
+                reduceGroups = 0;
+            }
         }
 
-        public override void Dispatch(CommandBuffer cmd, Args args)
+        void DispatchStage(CommandBuffer cmd, int kernel, in DispatchPlan plan, bool reduced)
         {
-            Assert.IsTrue(Valid);
+            if (plan.indirect)
+                cmd.DispatchCompute(m_CS, kernel, plan.args, reduced ? 12u : 0u);
+            else
+                cmd.DispatchCompute(m_CS, kernel, reduced ? plan.reduceGroups : plan.sortGroups, 1, 1);
+        }
 
-            SupportResourcesFFX resources = args.resources as SupportResourcesFFX;
+        static GraphicsBuffer EnsureReadBuffer(GraphicsBuffer source, ref GraphicsBuffer readBuffer, string name)
+        {
+            if (readBuffer == null || readBuffer.count != source.count || readBuffer.stride != source.stride)
+            {
+                readBuffer?.Dispose();
+                readBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopyDestination,
+                    source.count, source.stride) { name = name };
+            }
 
+            return readBuffer;
+        }
+
+        static void PrepareReadBuffers(SupportResourcesFFX resources, bool copyReadBuffers,
+            out GraphicsBuffer scratchBufferRead, out GraphicsBuffer reducedScratchBufferRead)
+        {
+            scratchBufferRead = resources.scratchBuffer;
+            reducedScratchBufferRead = resources.reducedScratchBuffer;
+
+            if (!copyReadBuffers)
+                return;
+
+            scratchBufferRead = EnsureReadBuffer(resources.scratchBuffer, ref resources.scratchBufferTemp, "scratchBuffer_READ");
+            reducedScratchBufferRead = EnsureReadBuffer(resources.reducedScratchBuffer,
+                ref resources.reducedScratchBufferTemp, "reducedScratchBuffer_READ");
+        }
+
+        void RunSortPasses(CommandBuffer cmd, Args args, SupportResourcesFFX resources, in DispatchPlan plan)
+        {
             GraphicsBuffer srcKeyBuffer = args.inputKeys;
             GraphicsBuffer srcPayloadBuffer = args.inputValues;
             GraphicsBuffer dstKeyBuffer = resources.sortScratchBuffer;
             GraphicsBuffer dstPayloadBuffer = resources.payloadScratchBuffer;
 
-            SortConstants constants = default;
-            constants.numKeys = args.count;
-            uint BlockSize = FFX_PARALLELSORT_ELEMENTS_PER_THREAD * FFX_PARALLELSORT_THREADGROUP_SIZE;
-            uint NumBlocks = DivRoundUp(args.count, BlockSize);
+            bool copyReadBuffers = GaussianSplatPlatform.IsWebGPU;
+            PrepareReadBuffers(resources, copyReadBuffers, out GraphicsBuffer scratchBufferRead,
+                out GraphicsBuffer reducedScratchBufferRead);
 
-            // Figure out data distribution
-            uint numThreadGroupsToRun = FFX_PARALLELSORT_MAX_THREADGROUPS_TO_RUN;
-            uint BlocksPerThreadGroup = (NumBlocks / numThreadGroupsToRun);
-            constants.numThreadGroupsWithAdditionalBlocks = NumBlocks % numThreadGroupsToRun;
-
-            if (NumBlocks < numThreadGroupsToRun)
+            for (uint shift = 0; shift < 32; shift += FFX_PARALLELSORT_SORT_BITS_PER_PASS)
             {
-                BlocksPerThreadGroup = 1;
-                numThreadGroupsToRun = NumBlocks;
-                constants.numThreadGroupsWithAdditionalBlocks = 0;
-            }
-
-            constants.numThreadGroups = numThreadGroupsToRun;
-            constants.numBlocksPerThreadGroup = BlocksPerThreadGroup;
-
-            // Calculate the number of thread groups to run for reduction (each thread group can process BlockSize number of entries)
-            uint numReducedThreadGroupsToRun = FFX_PARALLELSORT_SORT_BIN_COUNT * ((BlockSize > numThreadGroupsToRun) ? 1 : (numThreadGroupsToRun + BlockSize - 1) / BlockSize);
-            constants.numReduceThreadgroupPerBin = numReducedThreadGroupsToRun / FFX_PARALLELSORT_SORT_BIN_COUNT;
-            constants.numScanValues = numReducedThreadGroupsToRun;	// The number of reduce thread groups becomes our scan count (as each thread group writes out 1 value that needs scan prefix)
-
-            // Setup overall constants
-            cmd.SetComputeIntParam(m_CS, "numKeys", (int)constants.numKeys);
-            cmd.SetComputeIntParam(m_CS, "numBlocksPerThreadGroup", (int)constants.numBlocksPerThreadGroup);
-            cmd.SetComputeIntParam(m_CS, "numThreadGroups", (int)constants.numThreadGroups);
-            cmd.SetComputeIntParam(m_CS, "numThreadGroupsWithAdditionalBlocks", (int)constants.numThreadGroupsWithAdditionalBlocks);
-            cmd.SetComputeIntParam(m_CS, "numReduceThreadgroupPerBin", (int)constants.numReduceThreadgroupPerBin);
-            cmd.SetComputeIntParam(m_CS, "numScanValues", (int)constants.numScanValues);
-
-            // WebGPU does not allow the same buffer to be bound twice, for both read and write access
-            var copyReadBuffers = SystemInfo.graphicsDeviceType == GraphicsDeviceType.WebGPU;
-
-            var reducedScratchBufferRead = resources.reducedScratchBuffer;
-            if (copyReadBuffers)
-            {
-                if (resources.reducedScratchBufferTemp == null || resources.reducedScratchBufferTemp.count != resources.reducedScratchBuffer.count)
-                {
-                    resources.reducedScratchBufferTemp?.Dispose();
-                    var src = resources.reducedScratchBuffer;
-                    reducedScratchBufferRead = new GraphicsBuffer(
-                        GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopyDestination,
-                        src.count, src.stride);
-                    reducedScratchBufferRead.name = "reducedScratchBuffer_READ";
-                    resources.reducedScratchBufferTemp = reducedScratchBufferRead;
-                }
-                reducedScratchBufferRead = resources.reducedScratchBufferTemp;
-            }
-
-            var scratchBufferRead = resources.scratchBuffer;
-            if (copyReadBuffers)
-            {
-                if (resources.scratchBufferTemp == null || resources.scratchBufferTemp.count != resources.scratchBuffer.count)
-                {
-                    resources.scratchBufferTemp?.Dispose();
-                    var src = resources.scratchBuffer;
-                    scratchBufferRead = new GraphicsBuffer(
-                        GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopyDestination,
-                        src.count, src.stride);
-                    scratchBufferRead.name = "scratchBuffer_READ";
-
-                    resources.scratchBufferTemp = scratchBufferRead;
-                }
-                scratchBufferRead = resources.scratchBufferTemp;
-            }
-
-            // Execute the sort algorithm in 4-bit increments
-            constants.shift = 0;
-            for (uint i = 0; constants.shift < 32; constants.shift += FFX_PARALLELSORT_SORT_BITS_PER_PASS, ++i)
-            {
-                cmd.SetComputeIntParam(m_CS, "shift", (int)constants.shift);
+                cmd.SetComputeIntParam(m_CS, "shift", (int)shift);
 
                 // Sum
                 cmd.SetComputeBufferParam(m_CS, m_KernelSum, "rw_source_keys", srcKeyBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelSum, "rw_sum_table", resources.scratchBuffer);
-                cmd.DispatchCompute(m_CS, m_KernelSum, (int)numThreadGroupsToRun, 1, 1);
+                DispatchStage(cmd, m_KernelSum, plan, false);
 
                 // Reduce
                 cmd.SetComputeBufferParam(m_CS, m_KernelReduce, "rw_sum_table", resources.scratchBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelReduce, "rw_reduce_table", resources.reducedScratchBuffer);
-                cmd.DispatchCompute(m_CS, m_KernelReduce, (int)numReducedThreadGroupsToRun, 1, 1);
+                DispatchStage(cmd, m_KernelReduce, plan, true);
 
                 // Scan
                 if (copyReadBuffers)
-                {
                     cmd.CopyBuffer(resources.reducedScratchBuffer, reducedScratchBufferRead);
-                }
+
                 cmd.SetComputeBufferParam(m_CS, m_KernelScan, "rw_scan_source", reducedScratchBufferRead);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScan, "rw_scan_dest", resources.reducedScratchBuffer);
                 cmd.DispatchCompute(m_CS, m_KernelScan, 1, 1, 1);
 
                 // Scan add
-              if (copyReadBuffers)
-                {
+                if (copyReadBuffers)
                     cmd.CopyBuffer(resources.scratchBuffer, scratchBufferRead);
-                }
 
                 cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_source", scratchBufferRead);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_dest", resources.scratchBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_scratch", resources.reducedScratchBuffer);
-                cmd.DispatchCompute(m_CS, m_KernelScanAdd, (int)numReducedThreadGroupsToRun, 1, 1);
+                DispatchStage(cmd, m_KernelScanAdd, plan, true);
 
                 // Scatter
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_source_keys", srcKeyBuffer);
@@ -242,12 +235,77 @@ namespace GaussianSplatting.Runtime
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_sum_table", resources.scratchBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_source_payloads", srcPayloadBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_dest_payloads", dstPayloadBuffer);
-                cmd.DispatchCompute(m_CS, m_KernelScatter, (int)numThreadGroupsToRun, 1, 1);
+                DispatchStage(cmd, m_KernelScatter, plan, false);
 
-                // Swap
                 (srcKeyBuffer, dstKeyBuffer) = (dstKeyBuffer, srcKeyBuffer);
                 (srcPayloadBuffer, dstPayloadBuffer) = (dstPayloadBuffer, srcPayloadBuffer);
             }
+        }
+
+        public override void Dispatch(CommandBuffer cmd, Args args)
+        {
+            Assert.IsTrue(Valid);
+
+            SupportResourcesFFX resources = args.resources as SupportResourcesFFX;
+            Assert.IsNotNull(resources);
+
+            if (args.count == 0)
+                return;
+
+            uint blockSize = FFX_PARALLELSORT_ELEMENTS_PER_THREAD * FFX_PARALLELSORT_THREADGROUP_SIZE;
+            uint numBlocks = DivRoundUp(args.count, blockSize);
+            uint numThreadGroups = FFX_PARALLELSORT_MAX_THREADGROUPS_TO_RUN;
+            uint blocksPerThreadGroup = numBlocks / numThreadGroups;
+            uint additionalBlockGroups = numBlocks % numThreadGroups;
+
+            if (numBlocks < numThreadGroups)
+            {
+                blocksPerThreadGroup = 1;
+                numThreadGroups = numBlocks;
+                additionalBlockGroups = 0;
+            }
+
+            uint numReducedThreadGroups = FFX_PARALLELSORT_SORT_BIN_COUNT *
+                (blockSize > numThreadGroups ? 1 : DivRoundUp(numThreadGroups, blockSize));
+            uint numReduceThreadGroupsPerBin = numReducedThreadGroups / FFX_PARALLELSORT_SORT_BIN_COUNT;
+
+            cmd.SetComputeIntParam(m_CS, "_FfxUseGpuSortCount", 0);
+            cmd.SetComputeConstantBufferParam(m_CS, s_IndirectConstantsID,
+                resources.indirectConstantsRead, 0, kIndirectConstantsSize);
+
+            cmd.SetComputeIntParam(m_CS, "numKeys", (int)args.count);
+            cmd.SetComputeIntParam(m_CS, "numBlocksPerThreadGroup", (int)blocksPerThreadGroup);
+            cmd.SetComputeIntParam(m_CS, "numThreadGroups", (int)numThreadGroups);
+            cmd.SetComputeIntParam(m_CS, "numThreadGroupsWithAdditionalBlocks", (int)additionalBlockGroups);
+            cmd.SetComputeIntParam(m_CS, "numReduceThreadgroupPerBin", (int)numReduceThreadGroupsPerBin);
+            cmd.SetComputeIntParam(m_CS, "numScanValues", (int)numReducedThreadGroups);
+
+            DispatchPlan plan = new((int)numThreadGroups, (int)numReducedThreadGroups);
+            RunSortPasses(cmd, args, resources, plan);
+        }
+
+        public override void DispatchIndirect(CommandBuffer cmd, Args args, GraphicsBuffer sortCountBuffer)
+        {
+            Assert.IsTrue(Valid);
+
+            SupportResourcesFFX resources = args.resources as SupportResourcesFFX;
+            Assert.IsNotNull(resources);
+            Assert.IsNotNull(sortCountBuffer);
+
+            cmd.SetComputeIntParam(m_CS, "_FfxUseGpuSortCount", 1);
+            cmd.SetComputeIntParam(m_CS, "_FfxMaxNumKeys", (int)args.count);
+            cmd.SetComputeBufferParam(m_CS, m_KernelBuildIndirectArgs, "_FfxSortCount", sortCountBuffer);
+            cmd.SetComputeBufferParam(m_CS, m_KernelBuildIndirectArgs, "_FfxIndirectConstantsOut",
+                resources.indirectConstantsWrite);
+            cmd.SetComputeBufferParam(m_CS, m_KernelBuildIndirectArgs, "_FfxDispatchArgs", resources.dispatchArgs);
+            cmd.DispatchCompute(m_CS, m_KernelBuildIndirectArgs, 1, 1, 1);
+
+            cmd.CopyBuffer(resources.indirectConstantsWrite, resources.indirectConstantsRead);
+            cmd.SetComputeConstantBufferParam(m_CS, s_IndirectConstantsID,
+                resources.indirectConstantsRead, 0, kIndirectConstantsSize);
+
+            DispatchPlan plan = new(resources.dispatchArgs);
+            RunSortPasses(cmd, args, resources, plan);
         }
     }
 }

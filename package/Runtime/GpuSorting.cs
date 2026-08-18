@@ -28,6 +28,11 @@ namespace GaussianSplatting.Runtime
 
         public virtual void Dispatch(CommandBuffer cmd, Args args) { }
 
+        public virtual void DispatchIndirect(CommandBuffer cmd, Args args, GraphicsBuffer countBuffer)
+        {
+            throw new System.NotSupportedException($"{GetType().Name} does not support GPU-count sorting.");
+        }
+
         public virtual void DisposeTempBuffers() {}
 
         protected static uint DivRoundUp(uint x, uint y) => (x + y - 1) / y;

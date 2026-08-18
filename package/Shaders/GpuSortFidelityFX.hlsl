@@ -1,6 +1,10 @@
 // Originally based on FidelityFX SDK, Copyright © 2023 Advanced Micro Devices, Inc., MIT license
 // https://github.com/GPUOpen-Effects/FidelityFX-ParallelSort v1.1.1
 
+static const uint kFfxBlockSize = 4 * 128;
+static const uint kFfxSortBinCount = 16;
+static const uint kFfxMaxThreadGroups = 800;
+
 // -------- Constant buffer data
 
 cbuffer cbParallelSort : register(b0) {
@@ -12,27 +16,58 @@ cbuffer cbParallelSort : register(b0) {
     uint numScanValues;
     uint shift;
     uint padding;
+    uint _FfxUseGpuSortCount;
+    uint _FfxMaxNumKeys;
+    uint padding1;
+    uint padding2;
 };
 
-uint FfxNumKeys() {
-    return numKeys;
+cbuffer cbParallelSortIndirect : register(b1)
+{
+    uint indirectNumKeys;
+    int indirectNumBlocksPerThreadGroup;
+    uint indirectNumThreadGroups;
+    uint indirectNumThreadGroupsWithAdditionalBlocks;
+    uint indirectNumReduceThreadgroupPerBin;
+    uint indirectNumScanValues;
+    uint indirectPadding0;
+    uint indirectPadding1;
+};
+
+uint FfxNumKeys()
+{
+    return _FfxUseGpuSortCount != 0 ? indirectNumKeys : numKeys;
 }
-int FfxNumBlocksPerThreadGroup() {
-    return numBlocksPerThreadGroup;
+
+int FfxNumBlocksPerThreadGroup()
+{
+    return _FfxUseGpuSortCount != 0 ? indirectNumBlocksPerThreadGroup : numBlocksPerThreadGroup;
 }
-uint FfxNumThreadGroups() {
-    return numThreadGroups;
+
+uint FfxNumThreadGroups()
+{
+    return _FfxUseGpuSortCount != 0 ? indirectNumThreadGroups : numThreadGroups;
 }
-uint FfxNumThreadGroupsWithAdditionalBlocks() {
-    return numThreadGroupsWithAdditionalBlocks;
+
+uint FfxNumThreadGroupsWithAdditionalBlocks()
+{
+    return _FfxUseGpuSortCount != 0 ?
+        indirectNumThreadGroupsWithAdditionalBlocks :
+        numThreadGroupsWithAdditionalBlocks;
 }
-uint FfxNumReduceThreadgroupPerBin() {
-    return numReduceThreadgroupPerBin;
+
+uint FfxNumReduceThreadgroupPerBin()
+{
+    return _FfxUseGpuSortCount != 0 ? indirectNumReduceThreadgroupPerBin : numReduceThreadgroupPerBin;
 }
-uint FfxNumScanValues() {
-    return numScanValues;
+
+uint FfxNumScanValues()
+{
+    return _FfxUseGpuSortCount != 0 ? indirectNumScanValues : numScanValues;
 }
-uint FfxShiftBit() {
+
+uint FfxShiftBit()
+{
     return shift;
 }
 

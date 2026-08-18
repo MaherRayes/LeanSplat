@@ -12,6 +12,7 @@ namespace GaussianSplatting.Editor
         SerializedProperty m_PropRenderStrategy;
         SerializedProperty m_PropGlobalSortNthFrame;
         SerializedProperty m_PropSortMode;
+        SerializedProperty m_PropEnableFrustumCulling;
         SerializedProperty m_PropShaderSplats;
         SerializedProperty m_PropShaderComposite;
         SerializedProperty m_PropCSSplatUtilitiesRadix;
@@ -24,6 +25,7 @@ namespace GaussianSplatting.Editor
             m_PropRenderStrategy = serializedObject.FindProperty("m_RenderStrategy");
             m_PropGlobalSortNthFrame = serializedObject.FindProperty("m_GlobalSortNthFrame");
             m_PropSortMode = serializedObject.FindProperty("m_SortMode");
+            m_PropEnableFrustumCulling = serializedObject.FindProperty("m_EnableFrustumCulling");
             m_PropShaderSplats = serializedObject.FindProperty("m_GlobalSplatsShader");
             m_PropShaderComposite = serializedObject.FindProperty("m_GlobalCompositeShader");
             m_PropCSSplatUtilitiesRadix = serializedObject.FindProperty("m_CSSplatUtilitiesRadix");
@@ -37,8 +39,7 @@ namespace GaussianSplatting.Editor
             GUILayout.Label("Global Render Strategy", EditorStyles.boldLabel);
             EditorGUILayout.PropertyField(m_PropRenderStrategy);
 
-            bool globalSort =
-                m_PropRenderStrategy.enumValueIndex ==
+            bool globalSort = m_PropRenderStrategy.enumValueIndex ==
                 (int)GaussianSplatGlobalSettings.SplatRenderStrategy.GlobalSort;
 
             using (new EditorGUI.DisabledScope(!globalSort))
@@ -77,6 +78,8 @@ namespace GaussianSplatting.Editor
 
                 return;
             }
+
+            EditorGUILayout.PropertyField(m_PropEnableFrustumCulling);
 
             EditorGUILayout.Space();
 

@@ -27,6 +27,8 @@ namespace GaussianSplatting.Editor
         SerializedProperty m_PropSHOrder;
         SerializedProperty m_PropSHOnly;
         SerializedProperty m_PropSortNthFrame;
+        SerializedProperty m_PropPrintCulledSplats;
+        SerializedProperty m_PropDebugCullReadbackEveryNFrames;
         SerializedProperty m_PropRenderMode;
         SerializedProperty m_PropPointDisplaySize;
         SerializedProperty m_PropCutouts;
@@ -68,6 +70,8 @@ namespace GaussianSplatting.Editor
             m_PropSHOrder = serializedObject.FindProperty("m_SHOrder");
             m_PropSHOnly = serializedObject.FindProperty("m_SHOnly");
             m_PropSortNthFrame = serializedObject.FindProperty("m_SortNthFrame");
+            m_PropPrintCulledSplats = serializedObject.FindProperty("m_PrintCulledSplats");
+            m_PropDebugCullReadbackEveryNFrames = serializedObject.FindProperty("m_DebugCullReadbackEveryNFrames");
             m_PropRenderMode = serializedObject.FindProperty("m_RenderMode");
             m_PropPointDisplaySize = serializedObject.FindProperty("m_PointDisplaySize");
             m_PropCutouts = serializedObject.FindProperty("m_Cutouts");
@@ -113,6 +117,13 @@ namespace GaussianSplatting.Editor
             EditorGUILayout.PropertyField(m_PropSHOrder);
             EditorGUILayout.PropertyField(m_PropSHOnly);
             EditorGUILayout.PropertyField(m_PropSortNthFrame);
+
+            EditorGUILayout.PropertyField(m_PropPrintCulledSplats);
+
+            using (new EditorGUI.DisabledScope(!m_PropPrintCulledSplats.boolValue))
+            {
+                EditorGUILayout.PropertyField(m_PropDebugCullReadbackEveryNFrames);
+            }
 
             EditorGUILayout.Space();
             GUILayout.Label("Debugging Tweaks", EditorStyles.boldLabel);
