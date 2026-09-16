@@ -8,7 +8,7 @@ Shader "Hidden/Gaussian Splatting/Composite"
             ZWrite Off
             ZTest Always
             Cull Off
-            Blend SrcAlpha OneMinusSrcAlpha
+            Blend SrcAlpha OneMinusSrcAlpha, One OneMinusSrcAlpha
 
 CGPROGRAM
 #pragma vertex vert
@@ -35,7 +35,13 @@ Texture2D _GaussianSplatRT;
 half4 frag (v2f i) : SV_Target
 {
     half4 col = _GaussianSplatRT.Load(int3(i.vertex.xy, 0));
-    return float4(GammaToLinearSpace(col.rgb/col.a),col.a);
+
+    if(col.a <= 0.0)
+        return float4(0.0, 0.0, 0.0, 0.0);
+
+    float3 rgb = col.rgb / max(col.a, 1e-6);
+
+    return float4(GammaToLinearSpace(rgb),col.a);
 }
 ENDCG
         }
