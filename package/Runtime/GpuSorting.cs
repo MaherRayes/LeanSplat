@@ -13,6 +13,7 @@ namespace GaussianSplatting.Runtime
         public struct Args
         {
             public uint count;
+            public int sortKeysBits;
             public GraphicsBuffer inputKeys;
             public GraphicsBuffer inputValues;
             public SupportResources resources;

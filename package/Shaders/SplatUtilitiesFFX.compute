@@ -22,6 +22,9 @@
 #pragma kernel CSCalcDistancesVisible
 #pragma kernel CSCalcViewDataVisible
 #pragma kernel CSCalcDistancesVisibleGlobal
+#pragma kernel CSCullMark
+#pragma kernel CSScanGroupCounts
+#pragma kernel CSCompactVisible
 
 // FidelityFX GPU sorting
 #pragma kernel FfxBuildIndirectArgs
@@ -61,6 +64,17 @@ uint FloatToSortableUint(float f)
     uint fu = asuint(f);
     uint mask = -((int)(fu >> 31)) | 0x80000000;
     return fu ^ mask;
+}
+
+uint _SortKeyBits;
+float _SortDepthScale;
+float _SortDepthOffset;
+uint MakeSortKey(float viewDepth){
+    if(_SortKeyBits == 32 || _SortKeyBits == 0)
+        return FloatToSortableUint(viewDepth);
+
+    float maxKey = (float)((1u << _SortKeyBits) - 1u);
+    return (uint)clamp((viewDepth + _SortDepthOffset) * _SortDepthScale, 0.0, maxKey);
 }
 
 [numthreads(GROUP_SIZE,1,1)]
@@ -165,7 +179,7 @@ void CSCalcDistances(uint3 id : SV_DispatchThreadID)
     float3 pos = LoadSplatPos(origIdx);
     pos = mul(_MatrixMV, float4(pos.xyz, 1)).xyz;
 
-    _SplatSortDistances[idx + _SplatSortDistancesOffset] = FloatToSortableUint(pos.z);
+    _SplatSortDistances[idx + _SplatSortDistancesOffset] = MakeSortKey(pos.z);
 }
 
 [numthreads(GROUP_SIZE, 1, 1)]
@@ -185,7 +199,7 @@ void CSCalcDistancesVisible(uint3 id : SV_DispatchThreadID)
     pos = mul(_MatrixMV, float4(pos, 1)).xyz;
 
     _SplatSortDistances[visibleSlot] =
-        FloatToSortableUint(pos.z);
+        MakeSortKey(pos.z);
 
     // Initialize the sort payload for this visible element.
     _SplatSortKeys[visibleSlot] = splatIndex;
@@ -206,9 +220,10 @@ void CSCalcDistancesVisibleGlobal(uint3 id : SV_DispatchThreadID)
     float3 pos = LoadSplatPos(splatIndex);
     pos = mul(_MatrixMV, float4(pos, 1)).xyz;
 
-    _SplatSortDistances[globalSlot] = FloatToSortableUint(pos.z);
+    _SplatSortDistances[globalSlot] = MakeSortKey(pos.z);
     _SplatSortKeys[globalSlot] = _GlobalSplatOffset + splatIndex;
 }
+
 
 RWStructuredBuffer<SplatViewData> _SplatViewData;
 uint _SplatViewDataOffset;
@@ -521,6 +536,142 @@ void CSCullFrustum(uint3 id : SV_DispatchThreadID)
         if (outIdx < _SplatCount)
             _VisibleSplatKeys[outIdx] = idx;
     }
+}
+
+
+// ---------------- Opt6: stable culling order ----------------
+#define CULL_GROUP 256
+#define WORDS_PER_GROUP (CULL_GROUP / 32)   // 8 uints = 256 bits
+
+RWStructuredBuffer<uint> _VisibleMask;
+RWStructuredBuffer<uint> _GroupCounts;
+RWStructuredBuffer<uint> _GroupOffsets;
+uint _NumGroups;
+
+groupshared uint gs_Mask[WORDS_PER_GROUP];
+groupshared uint gs_Scan[CULL_GROUP];
+groupshared uint gs_Carry;
+
+// Same test as CSCullFrustum, as a function
+bool IsSplatVisibleFrustum(uint idx)
+{
+    if (_SplatBitsValid)
+    {
+        uint wordVal = _SplatDeletedBits.Load((idx / 32) * 4);
+        if (wordVal & (1u << (idx & 31)))
+            return false;
+    }
+
+    SplatData splat = LoadSplatData(idx);
+    if (IsSplatCut(splat.pos))
+        return false;
+
+    float3 centerWorldPos = mul(_MatrixObjectToWorld, float4(splat.pos, 1)).xyz;
+    float4 clip = mul(UNITY_MATRIX_VP, float4(centerWorldPos, 1));
+    if (clip.w <= 0)
+        return false;
+
+    float maxSc = max(splat.scale.x, max(splat.scale.y, splat.scale.z));
+    float rWorld = maxSc * _SplatScale * kCullSigma * _ObjectToWorldMaxAxisScale;
+    float padX = abs(UNITY_MATRIX_P[0][0]) * rWorld;
+    float padY = abs(UNITY_MATRIX_P[1][1]) * rWorld;
+    float m = max(kCullMargin, 1.0);
+    return !(abs(clip.x) > (clip.w * m + padX) || abs(clip.y) > (clip.w * m + padY));
+}
+
+[numthreads(CULL_GROUP, 1, 1)]
+void CSCullMark(uint3 gtid : SV_GroupThreadID, uint3 id : SV_DispatchThreadID)
+{
+    uint local = gtid.x;
+    uint idx = id.x;
+    uint groupIdx = idx / CULL_GROUP;
+
+    if (local < WORDS_PER_GROUP) gs_Mask[local] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    // NO early return: every thread must reach the barriers
+    bool visible = false;
+    if (idx < _SplatCount)
+        visible = IsSplatVisibleFrustum(idx);
+    if (visible)
+        InterlockedOr(gs_Mask[local >> 5], 1u << (local & 31));
+    GroupMemoryBarrierWithGroupSync();
+
+    if (local < WORDS_PER_GROUP)
+        _VisibleMask[groupIdx * WORDS_PER_GROUP + local] = gs_Mask[local];
+    if (local == 0)
+    {
+        uint c = 0;
+        for (uint w = 0; w < WORDS_PER_GROUP; w++) c += countbits(gs_Mask[w]);
+        _GroupCounts[groupIdx] = c;
+    }
+}
+
+[numthreads(CULL_GROUP, 1, 1)]
+void CSScanGroupCounts(uint3 gtid : SV_GroupThreadID)
+{
+    uint t = gtid.x;
+    uint objectBase = 0;                     // only thread 0 uses it
+    if (t == 0)
+    {
+        objectBase = _GlobalVisibleKeyCount.Load(0);
+        gs_Carry = objectBase;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint start = 0; start < _NumGroups; start += CULL_GROUP)   // uniform loop, barriers OK
+    {
+        uint i = start + t;
+        uint v = i < _NumGroups ? _GroupCounts[i] : 0;
+        gs_Scan[t] = v;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint off = 1; off < CULL_GROUP; off <<= 1)
+        {
+            uint add = t >= off ? gs_Scan[t - off] : 0;
+            GroupMemoryBarrierWithGroupSync();
+            gs_Scan[t] += add;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (i < _NumGroups) _GroupOffsets[i] = gs_Carry + gs_Scan[t] - v;   // includes the base
+        GroupMemoryBarrierWithGroupSync();
+        if (t == CULL_GROUP - 1) gs_Carry += gs_Scan[CULL_GROUP - 1];
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (t == 0)
+    {
+        _GlobalVisibleKeyCount.Store(0, gs_Carry);          // base + this object's total
+        _VisibleKeyCount.Store(0, gs_Carry - objectBase);   // per-object count, for view data + args
+    }
+}
+
+[numthreads(CULL_GROUP, 1, 1)]
+void CSCompactVisible(uint3 id : SV_DispatchThreadID)
+{
+    uint splatIndex = id.x;
+    if (splatIndex >= _SplatCount)
+        return;                              // OK: no barriers in this kernel
+
+    uint wordIdx = splatIndex >> 5;
+    uint bit = splatIndex & 31;
+    uint word = _VisibleMask[wordIdx];
+    if ((word & (1u << bit)) == 0)
+        return;
+
+    uint groupIdx = splatIndex / CULL_GROUP;
+    uint rank = countbits(word & ((1u << bit) - 1u));
+    for (uint w = groupIdx * WORDS_PER_GROUP; w < wordIdx; w++)
+        rank += countbits(_VisibleMask[w]);
+
+    uint globalSlot = _GroupOffsets[groupIdx] + rank;
+    uint objectBase = _GroupOffsets[0];      // group 0 starts exactly at the base
+
+    float3 pos = LoadSplatPos(splatIndex);
+    pos = mul(_MatrixMV, float4(pos, 1)).xyz;
+
+    _SplatSortDistances[globalSlot] = MakeSortKey(pos.z);
+    _SplatSortKeys[globalSlot] = _GlobalSplatOffset + splatIndex;
+    _VisibleSplatKeys[globalSlot - objectBase] = splatIndex;   // per-object list, same stable order
 }
 
 

@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 Shader "Gaussian Splatting/Render Splats Global"
 {
+	Properties
+	{
+		_SrcBlend("Src Blend", Float) = 8	// 8 is OneMinusDstAlpha used by 16-Bit mode
+		_DstBlend("Dst Blend", Float) = 1	// 1 is One
+	}
     SubShader
     {
         Tags { "RenderType"="Transparent" "Queue"="Transparent" }
@@ -8,7 +13,7 @@ Shader "Gaussian Splatting/Render Splats Global"
         Pass
         {
             ZWrite Off
-            Blend OneMinusDstAlpha One
+            Blend [_SrcBlend] [_DstBlend]
             Cull Off
             
 CGPROGRAM
@@ -30,10 +35,24 @@ struct v2f
 
 StructuredBuffer<SplatViewData> _SplatViewData;
 
+uint _SplatsBackToFront;					// 0 = Front to back, 1 = Back to front
+//Args needed for drawing back to front
+uint _SplatCount;						// 0 = need to read from _ArgsDispatchVisible because of frustum culling, Otherwise use it.
+ByteAddressBuffer _ArgsDispatchVisible;	// Needed for the number of splats after frustum culling
+float _SplatColorScale; 				// For brightness correction
+
+
 v2f vert (uint vtxID : SV_VertexID, uint instID : SV_InstanceID)
 {
     v2f o = (v2f)0;
-    instID = _OrderBuffer[instID];
+
+    if (_SplatsBackToFront){
+		uint drawCount = _SplatCount != 0 ? _SplatCount : _ArgsDispatchVisible.Load(4);
+		instID = drawCount - 1 - instID;
+	}
+
+	instID = _OrderBuffer[instID];
+	
 	SplatViewData view = _SplatViewData[instID];
 	float4 centerClipPos = view.pos;
 	bool behindCam = centerClipPos.w <= 0;
@@ -90,7 +109,9 @@ half4 frag (v2f i) : SV_Target
     if (alpha < 1.0/255.0)
         discard;
 
+	i.col.rgb = i.col.rgb * _SplatColorScale;
     half4 res = half4(i.col.rgb * alpha, alpha);
+	
     return res;
 }
 ENDCG

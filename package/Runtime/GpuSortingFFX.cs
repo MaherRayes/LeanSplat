@@ -30,9 +30,9 @@ namespace GaussianSplatting.Runtime
             public GraphicsBuffer sortScratchBuffer;
             public GraphicsBuffer payloadScratchBuffer;
             public GraphicsBuffer scratchBuffer;
-            public GraphicsBuffer scratchBufferTemp;
+            public GraphicsBuffer scratchBufferAlt;
             public GraphicsBuffer reducedScratchBuffer;
-            public GraphicsBuffer reducedScratchBufferTemp;
+            public GraphicsBuffer reducedScratchBufferAlt;
             public GraphicsBuffer dispatchArgs;
             public GraphicsBuffer indirectConstantsWrite;
             public GraphicsBuffer indirectConstantsRead;
@@ -51,8 +51,10 @@ namespace GaussianSplatting.Runtime
                 {
                     sortScratchBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "FfxSortSortScratch" },
                     payloadScratchBuffer = new GraphicsBuffer(target, (int)count, 4) { name = "FfxSortPayloadScratch" },
-                    scratchBuffer = new GraphicsBuffer(target | GraphicsBuffer.Target.CopySource, (int)scratchBufferSize, 4) { name = "FfxSortScratch" },
-                    reducedScratchBuffer = new GraphicsBuffer(target | GraphicsBuffer.Target.CopySource, (int)reduceScratchBufferSize, 4) { name = "FfxSortReducedScratch" },
+                    scratchBuffer = new GraphicsBuffer(target, (int)scratchBufferSize, 4) { name = "FfxSortScratch" },
+                    scratchBufferAlt = new GraphicsBuffer(target, (int)scratchBufferSize, 4) { name = "FfxSortScratchAlt" },
+                    reducedScratchBuffer = new GraphicsBuffer(target, (int)reduceScratchBufferSize, 4) { name = "FfxSortReducedScratch" },
+                    reducedScratchBufferAlt = new GraphicsBuffer(target, (int)reduceScratchBufferSize, 4) { name = "FfxSortReducedScratchAlt" },
                     dispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 6, 4) { name = "FfxSortDispatchArgs" },
                     indirectConstantsWrite = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopySource, 8, 4) { name = "FfxSortIndirectConstants_WRITE" },
                     indirectConstantsRead = new GraphicsBuffer(GraphicsBuffer.Target.Constant | GraphicsBuffer.Target.CopyDestination, 8, 4) { name = "FfxSortIndirectConstants_READ" },
@@ -66,9 +68,9 @@ namespace GaussianSplatting.Runtime
                 sortScratchBuffer?.Dispose();
                 payloadScratchBuffer?.Dispose();
                 scratchBuffer?.Dispose();
-                scratchBufferTemp?.Dispose();
+                scratchBufferAlt?.Dispose();
                 reducedScratchBuffer?.Dispose();
-                reducedScratchBufferTemp?.Dispose();
+                reducedScratchBufferAlt?.Dispose();
                 dispatchArgs?.Dispose();
                 indirectConstantsWrite?.Dispose();
                 indirectConstantsRead?.Dispose();
@@ -76,9 +78,9 @@ namespace GaussianSplatting.Runtime
                 sortScratchBuffer = null;
                 payloadScratchBuffer = null;
                 scratchBuffer = null;
-                scratchBufferTemp = null;
+                scratchBufferAlt = null;
                 reducedScratchBuffer = null;
-                reducedScratchBufferTemp = null;
+                reducedScratchBufferAlt = null;
                 dispatchArgs = null;
                 indirectConstantsWrite = null;
                 indirectConstantsRead = null;
@@ -161,32 +163,6 @@ namespace GaussianSplatting.Runtime
                 cmd.DispatchCompute(m_CS, kernel, reduced ? plan.reduceGroups : plan.sortGroups, 1, 1);
         }
 
-        static GraphicsBuffer EnsureReadBuffer(GraphicsBuffer source, ref GraphicsBuffer readBuffer, string name)
-        {
-            if (readBuffer == null || readBuffer.count != source.count || readBuffer.stride != source.stride)
-            {
-                readBuffer?.Dispose();
-                readBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured | GraphicsBuffer.Target.CopyDestination,
-                    source.count, source.stride) { name = name };
-            }
-
-            return readBuffer;
-        }
-
-        static void PrepareReadBuffers(SupportResourcesFFX resources, bool copyReadBuffers,
-            out GraphicsBuffer scratchBufferRead, out GraphicsBuffer reducedScratchBufferRead)
-        {
-            scratchBufferRead = resources.scratchBuffer;
-            reducedScratchBufferRead = resources.reducedScratchBuffer;
-
-            if (!copyReadBuffers)
-                return;
-
-            scratchBufferRead = EnsureReadBuffer(resources.scratchBuffer, ref resources.scratchBufferTemp, "scratchBuffer_READ");
-            reducedScratchBufferRead = EnsureReadBuffer(resources.reducedScratchBuffer,
-                ref resources.reducedScratchBufferTemp, "reducedScratchBuffer_READ");
-        }
-
         void RunSortPasses(CommandBuffer cmd, Args args, SupportResourcesFFX resources, in DispatchPlan plan)
         {
             GraphicsBuffer srcKeyBuffer = args.inputKeys;
@@ -194,11 +170,10 @@ namespace GaussianSplatting.Runtime
             GraphicsBuffer dstKeyBuffer = resources.sortScratchBuffer;
             GraphicsBuffer dstPayloadBuffer = resources.payloadScratchBuffer;
 
-            bool copyReadBuffers = GaussianSplatPlatform.IsWebGPU;
-            PrepareReadBuffers(resources, copyReadBuffers, out GraphicsBuffer scratchBufferRead,
-                out GraphicsBuffer reducedScratchBufferRead);
+            int bits = args.sortKeysBits > 0 ? args.sortKeysBits : 32;
+            uint keyBits = (uint)Mathf.Clamp(bits / 8 * 8, 8, 32);
 
-            for (uint shift = 0; shift < 32; shift += FFX_PARALLELSORT_SORT_BITS_PER_PASS)
+            for (uint shift = 0; shift < keyBits; shift += FFX_PARALLELSORT_SORT_BITS_PER_PASS)
             {
                 cmd.SetComputeIntParam(m_CS, "shift", (int)shift);
 
@@ -213,26 +188,22 @@ namespace GaussianSplatting.Runtime
                 DispatchStage(cmd, m_KernelReduce, plan, true);
 
                 // Scan
-                if (copyReadBuffers)
-                    cmd.CopyBuffer(resources.reducedScratchBuffer, reducedScratchBufferRead);
 
-                cmd.SetComputeBufferParam(m_CS, m_KernelScan, "rw_scan_source", reducedScratchBufferRead);
-                cmd.SetComputeBufferParam(m_CS, m_KernelScan, "rw_scan_dest", resources.reducedScratchBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelScan, "rw_scan_source", resources.reducedScratchBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelScan, "rw_scan_dest", resources.reducedScratchBufferAlt);
                 cmd.DispatchCompute(m_CS, m_KernelScan, 1, 1, 1);
 
                 // Scan add
-                if (copyReadBuffers)
-                    cmd.CopyBuffer(resources.scratchBuffer, scratchBufferRead);
 
-                cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_source", scratchBufferRead);
-                cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_dest", resources.scratchBuffer);
-                cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_scratch", resources.reducedScratchBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_source", resources.scratchBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_dest", resources.scratchBufferAlt);
+                cmd.SetComputeBufferParam(m_CS, m_KernelScanAdd, "rw_scan_scratch", resources.reducedScratchBufferAlt);
                 DispatchStage(cmd, m_KernelScanAdd, plan, true);
 
                 // Scatter
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_source_keys", srcKeyBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_dest_keys", dstKeyBuffer);
-                cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_sum_table", resources.scratchBuffer);
+                cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_sum_table", resources.scratchBufferAlt);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_source_payloads", srcPayloadBuffer);
                 cmd.SetComputeBufferParam(m_CS, m_KernelScatter, "rw_dest_payloads", dstPayloadBuffer);
                 DispatchStage(cmd, m_KernelScatter, plan, false);

@@ -11,9 +11,15 @@ namespace GaussianSplatting.Runtime
         public GraphicsBuffer sortDistances;
         public GraphicsBuffer viewData;
         public GraphicsBuffer indexBuffer;
+        public GraphicsBuffer drawArgs;
         public GraphicsBuffer visibleCount;
         public GraphicsBuffer visibleDispatchArgs;
-        public GraphicsBuffer drawArgs;
+        public GraphicsBuffer VisibleMask;
+        public GraphicsBuffer GroupCounts;
+        public GraphicsBuffer GroupOffsets;
+        public GraphicsBuffer BlockSums;
+        public GraphicsBuffer CullBase;
+        
 
         readonly MaterialPropertyBlock m_Mpb = new();
         public MaterialPropertyBlock mpb => m_Mpb;
@@ -21,6 +27,8 @@ namespace GaussianSplatting.Runtime
         public int m_FrameCounter;
 
         bool m_CullDataValid;
+
+        bool m_StableCulling;
 
         public bool HasValidCullData =>
             m_CullDataValid &&
@@ -35,9 +43,10 @@ namespace GaussianSplatting.Runtime
         SortMode m_SortMode;
         ComputeShader m_CSSplatUtilities;
 
-        public bool EnsureCapacity(int totalSplatCount, SortMode resolvedSortMode, ComputeShader splatUtilities)
+        public bool EnsureCapacity(int totalSplatCount, int sortKeysBits, bool stableCulling, SortMode resolvedSortMode, ComputeShader splatUtilities)
         {
             m_Count = totalSplatCount;
+            m_SorterArgs.sortKeysBits = sortKeysBits;
 
             bool sorterMatchesMode = resolvedSortMode == SortMode.Radix
                 ? m_Sorter is GpuSortingRadix
@@ -46,6 +55,8 @@ namespace GaussianSplatting.Runtime
             bool resourcesMatchMode = resolvedSortMode == SortMode.Radix
                 ? m_SorterArgs.resources is GpuSortingRadix.SupportResourcesRadix
                 : m_SorterArgs.resources is GpuSortingFFX.SupportResourcesFFX;
+
+            bool stableCullingMatchMode = m_StableCulling == stableCulling;
 
             if (totalSplatCount <= 0)
                 return false;
@@ -60,7 +71,8 @@ namespace GaussianSplatting.Runtime
                 totalSplatCount > m_Capacity ||
                 splatUtilities == null ||
                 !sorterMatchesMode ||
-                !resourcesMatchMode;
+                !resourcesMatchMode ||
+                !stableCullingMatchMode;
 
             if (!needsRecreate)
             {
@@ -79,14 +91,25 @@ namespace GaussianSplatting.Runtime
             m_SortMode = resolvedSortMode;
             m_CSSplatUtilities = splatUtilities;
             m_Capacity = totalSplatCount;
+            m_StableCulling = stableCulling;
 
             //initialize global buffers
             sortDistances = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalSplatCount, 4) { name = "GlobalGaussianSplatSortDistances" };
             sortkeys = new GraphicsBuffer(GraphicsBuffer.Target.Structured, totalSplatCount, 4) { name = "GlobalGaussianSplatSortIndices" };
             viewData = new GraphicsBuffer(GraphicsBuffer.Target.Structured, m_Capacity, GaussianSplatRenderer.kGpuViewDataSize) { name = "GlobalGaussianSplatViewData" };
+            drawArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 5, 4){ name = "GlobalGaussianDrawArgs" };
+            
             visibleCount = new GraphicsBuffer(GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.CopySource, 1, 4) { name = "GlobalGaussianVisibleCount" };
             visibleDispatchArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, 4){ name = "GlobalGaussianVisibleDispatchArgs" };
-            drawArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 5, 4){ name = "GlobalGaussianDrawArgs" };
+            if(stableCulling){
+                const int kCullGroup = 256;
+                int maxGroups = (totalSplatCount + kCullGroup - 1) / kCullGroup;
+                VisibleMask  = new GraphicsBuffer(GraphicsBuffer.Target.Structured, maxGroups * (kCullGroup / 32), 4) { name = "GlobalGaussianStableVisibleMask" };
+                GroupCounts  = new GraphicsBuffer(GraphicsBuffer.Target.Structured, maxGroups, 4) { name = "GlobalGaussianStableGroupCounts" };
+                GroupOffsets = new GraphicsBuffer(GraphicsBuffer.Target.Structured, maxGroups, 4) { name = "GlobalGaussianStableGroupOffsets" };
+                //BlockSums    = new GraphicsBuffer(GraphicsBuffer.Target.Structured, maxBlocks, 4);
+                //CullBase     = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4);
+            }
 
             m_CullDataValid = false;
 
@@ -123,6 +146,13 @@ namespace GaussianSplatting.Runtime
             });
 
             return true;
+        }
+
+        public void SetupSortKeys(CommandBuffer cmd, int bits, float scale, float offset)
+        {
+            cmd.SetComputeIntParam(m_CSSplatUtilities, GaussianSplatRenderer.Props.GlobalSortKeyBits, bits);
+            cmd.SetComputeFloatParam(m_CSSplatUtilities, GaussianSplatRenderer.Props.GlobalSortDepthScale, scale);
+            cmd.SetComputeFloatParam(m_CSSplatUtilities, GaussianSplatRenderer.Props.GlobalSortDepthOffset, offset);
         }
 
         public void BeginCulling(CommandBuffer cmd)
@@ -203,19 +233,30 @@ namespace GaussianSplatting.Runtime
             viewData?.Dispose();
             indexBuffer?.Dispose();
             m_SorterArgs.resources?.Dispose();
+            drawArgs?.Dispose();
             visibleCount?.Dispose();
             visibleDispatchArgs?.Dispose();
-            drawArgs?.Dispose();
+            VisibleMask?.Dispose();
+            GroupCounts?.Dispose();
+            GroupOffsets?.Dispose();
+            BlockSums?.Dispose();  
+            CullBase?.Dispose();  
 
+            
             sortkeys = null;
             sortDistances = null;
             viewData = null;
             indexBuffer = null;
             m_SorterArgs.resources = null;
-            visibleCount = null;
-            visibleDispatchArgs = null;
             drawArgs = null;
             m_Sorter = null;
+            visibleCount = null;
+            visibleDispatchArgs = null;
+            VisibleMask = null;
+            GroupCounts = null;
+            GroupOffsets = null;
+            BlockSums = null;
+            CullBase = null;
         }
 
         public void Dispose()

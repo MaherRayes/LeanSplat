@@ -70,7 +70,8 @@ namespace GaussianSplatting.Runtime
         GraphicsBuffer m_GpuVisibleKeyCount;
         GraphicsBuffer m_GpuVisibleSplatKeys;
         GraphicsBuffer m_GpuPosData;
-        GraphicsBuffer m_GpuPosDataTemp;
+        GraphicsBuffer m_GpuDummySelectedBits;
+        GraphicsBuffer m_GpuDummyDeletedBits;
         GraphicsBuffer m_GpuOtherData;
         GraphicsBuffer m_GpuSHData;
         Texture m_GpuColorData;
@@ -88,7 +89,7 @@ namespace GaussianSplatting.Runtime
 
         // Debug: cull visible count readback
         int m_LastCullDebugRequestFrame = -1;
-        int m_LastCullDebugRequestCamId = 0;
+        EntityId m_LastCullDebugRequestCamId = EntityId.None;
         string m_LastCullDebugRequestCamName = "";
         int m_LastCullDebugTotal = 0;
         bool m_CullDebugReadbackPending = false;
@@ -170,6 +171,17 @@ namespace GaussianSplatting.Runtime
             public static readonly int SplatOtherMouseDown = Shader.PropertyToID("_SplatOtherMouseDown");
             public static readonly int ArgsDispatchVisible = Shader.PropertyToID("_ArgsDispatchVisible");
             public static readonly int ArgsDrawQuad = Shader.PropertyToID("_ArgsDrawQuad");
+            public static readonly int GlobalShaderSrcBlend = Shader.PropertyToID("_SrcBlend");
+            public static readonly int GlobalShaderDstBlend = Shader.PropertyToID("_DstBlend");
+            public static readonly int GlobalShaderSplatsBackToFront = Shader.PropertyToID("_SplatsBackToFront");
+            public static readonly int GlobalShaderBackgroundCopy = Shader.PropertyToID("_SplatBackgroundCopy");
+            public static readonly int GlobalSortKeyBits = Shader.PropertyToID("_SortKeyBits");
+            public static readonly int GlobalSortDepthScale = Shader.PropertyToID("_SortDepthScale");
+            public static readonly int GlobalSortDepthOffset = Shader.PropertyToID("_SortDepthOffset");
+            public static readonly int VisibleMask  = Shader.PropertyToID("_VisibleMask");
+            public static readonly int GroupCounts  = Shader.PropertyToID("_GroupCounts");
+            public static readonly int GroupOffsets = Shader.PropertyToID("_GroupOffsets");
+            public static readonly int NumGroups    = Shader.PropertyToID("_NumGroups");
         }
 
         [field: NonSerialized] public bool editModified { get; private set; }
@@ -204,6 +216,9 @@ namespace GaussianSplatting.Runtime
             CalcDistancesVisible,
             CalcViewDataVisible,
             CalcDistancesVisibleGlobal,
+            CullMark,
+            ScanGroupCounts,
+            CompactVisible
         }
 
         enum KernelMode
@@ -240,7 +255,7 @@ namespace GaussianSplatting.Runtime
             m_GpuSHData.SetData(asset.shData.GetData<uint>());
             var (texWidth, texHeight) = GaussianSplatAsset.CalcTextureSize(asset.splatCount);
             var texFormat = GaussianSplatAsset.ColorFormatToGraphics(asset.colorFormat);
-            var tex = new Texture2D(texWidth, texHeight, texFormat, TextureCreationFlags.DontInitializePixels | TextureCreationFlags.IgnoreMipmapLimit | TextureCreationFlags.DontUploadUponCreate) { name = "GaussianColorData" };
+            var tex = new Texture2D(texWidth, texHeight, texFormat, TextureCreationFlags.DontInitializePixels | TextureCreationFlags.DontUploadUponCreate) { name = "GaussianColorData" };
             tex.SetPixelData(asset.colorData.GetData<byte>(), 0);
             tex.Apply(false, true);
             m_GpuColorData = tex;
@@ -298,6 +313,7 @@ namespace GaussianSplatting.Runtime
             m_SorterArgs.inputKeys = m_GpuSortDistances;
             m_SorterArgs.inputValues = m_GpuSortKeys;
             m_SorterArgs.count = (uint)count;
+            m_SorterArgs.sortKeysBits = 32;
             if (m_Sorter.Valid)
             {
                 if (m_SortMode == SortMode.Radix)
@@ -448,7 +464,7 @@ namespace GaussianSplatting.Runtime
 
             int every = Mathf.Max(1, m_DebugCullReadbackEveryNFrames);
             int frame = Time.renderedFrameCount;
-            int camId = cam ? cam.GetInstanceID() : 0;
+            EntityId camId = cam ? cam.GetEntityId() : EntityId.None;
 
             // throttle + avoid overlapping requests
             if (m_CullDebugReadbackPending) return;
@@ -536,6 +552,13 @@ namespace GaussianSplatting.Runtime
             CreateResourcesForAsset();
         }
 
+        void EnsureDummyBitBuffers()
+        {
+            // two separate buffers: one is bound writable, the other read-only, and WebGPU forbids sharing those
+            m_GpuDummySelectedBits ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, 4) { name = "GaussianDummySelectedBits" };
+            m_GpuDummyDeletedBits  ??= new GraphicsBuffer(GraphicsBuffer.Target.Raw, 4, 4) { name = "GaussianDummyDeletedBits" };
+        }
+
         void SetAssetDataOnCS(CommandBuffer cmb, KernelIndices kernel)
         {
             ComputeShader cs = m_CSSplatUtilities;
@@ -546,44 +569,9 @@ namespace GaussianSplatting.Runtime
             cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatSH, m_GpuSHData);
             cmb.SetComputeTextureParam(cs, kernelIndex, Props.SplatColor, m_GpuColorData);
 
-            // WebGPU does not allow the same buffer to be bound twice, for both read and write access
-            var copyReadBuffers = GaussianSplatPlatform.IsWebGPU;
-            bool tempBufferCopied = false;
-
-            if (copyReadBuffers && m_GpuEditSelected == null)
-            {
-                if (m_GpuPosDataTemp == null || m_GpuPosDataTemp.count != m_GpuPosData.count)
-                {
-                    DisposeBuffer(ref m_GpuPosDataTemp);
-                    var src = m_GpuPosData;
-                    m_GpuPosDataTemp = new GraphicsBuffer(
-                        src.target | GraphicsBuffer.Target.CopyDestination,
-                        src.count, src.stride);
-                }
-                tempBufferCopied = true;
-                cmb.CopyBuffer(m_GpuPosData, m_GpuPosDataTemp);
-                cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatSelectedBits, m_GpuPosDataTemp);
-            }
-            else
-                cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatSelectedBits, m_GpuEditSelected ?? m_GpuPosData);
-
-            if (copyReadBuffers && m_GpuEditDeleted == null)
-            {
-                if (m_GpuPosDataTemp == null || m_GpuPosDataTemp.count != m_GpuPosData.count)
-                {
-                    DisposeBuffer(ref m_GpuPosDataTemp);
-                    var src = m_GpuPosData;
-                    m_GpuPosDataTemp = new GraphicsBuffer(
-                        src.target | GraphicsBuffer.Target.CopyDestination,
-                        src.count, src.stride);
-                }
-                if (!tempBufferCopied)
-                    cmb.CopyBuffer(m_GpuPosData, m_GpuPosDataTemp);
-
-                cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatDeletedBits, m_GpuPosDataTemp);
-            }
-            else
-                cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatDeletedBits, m_GpuEditDeleted ?? m_GpuPosData);
+            EnsureDummyBitBuffers();
+            cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatSelectedBits, m_GpuEditSelected ?? m_GpuDummySelectedBits);
+            cmb.SetComputeBufferParam(cs, kernelIndex, Props.SplatDeletedBits,  m_GpuEditDeleted  ?? m_GpuDummyDeletedBits);
 
             cmb.SetComputeBufferParam(cs, kernelIndex, Props.OrderBuffer, m_GpuSortKeys);
 
@@ -624,8 +612,8 @@ namespace GaussianSplatting.Runtime
             DestroyImmediate(m_GpuColorData);
 
             DisposeBuffer(ref m_GpuPosData);
-            if (m_GpuPosDataTemp != null)
-                DisposeBuffer(ref m_GpuPosDataTemp);
+            DisposeBuffer(ref m_GpuDummySelectedBits);
+            DisposeBuffer(ref m_GpuDummyDeletedBits);
             DisposeBuffer(ref m_GpuOtherData);
             DisposeBuffer(ref m_GpuSHData);
             DisposeBuffer(ref m_GpuChunks);
@@ -763,6 +751,80 @@ namespace GaussianSplatting.Runtime
                 globalOffset, KernelMode.VisibleGlobal);
         }
 
+        void SetFrustumCullParams(CommandBuffer cmb, Matrix4x4 localToWorld)
+        {
+            cmb.SetComputeFloatParam(m_CSSplatUtilities, Props.SplatScale, m_SplatScale);
+            cmb.SetComputeMatrixParam(m_CSSplatUtilities, Props.MatrixObjectToWorld, localToWorld);
+
+            Vector3 axisX = new(localToWorld.m00, localToWorld.m10, localToWorld.m20);
+            Vector3 axisY = new(localToWorld.m01, localToWorld.m11, localToWorld.m21);
+            Vector3 axisZ = new(localToWorld.m02, localToWorld.m12, localToWorld.m22);
+            float maxAxisScale = Mathf.Max(axisX.magnitude, Mathf.Max(axisY.magnitude, axisZ.magnitude));
+            cmb.SetComputeFloatParam(m_CSSplatUtilities, Props.ObjectToWorldMaxAxisScale, maxAxisScale);
+        }
+
+        internal void CalcDistancesVisibleGlobalStable(CommandBuffer cmd, Camera cam, Matrix4x4 localToWorld,
+            GraphicsBuffer dstDistances, GraphicsBuffer dstKeys, GraphicsBuffer globalVisibleCount, int globalOffset,
+            GraphicsBuffer visibleMask, GraphicsBuffer groupCounts, GraphicsBuffer groupOffsets)
+        {
+            if (cam.cameraType == CameraType.Preview || m_SplatCount <= 0)
+                return;
+
+            EnsureFrustumCullBuffers();   // per-object list, count and indirect args
+
+            var cs = m_CSSplatUtilities;
+            int groups   = (m_SplatCount + 255) / 256;   // THIS object's groups; the buffers are sized for the largest
+            int kMark    = (int)KernelIndices.CullMark;
+            int kScan    = (int)KernelIndices.ScanGroupCounts;
+            int kCompact = (int)KernelIndices.CompactVisible;
+            int kArgs    = (int)KernelIndices.BuildVisibleIndirectArgs;
+
+            Matrix4x4 worldToCamera = cam.worldToCameraMatrix;
+            worldToCamera.m20 *= -1;
+            worldToCamera.m21 *= -1;
+            worldToCamera.m22 *= -1;
+
+            cmd.BeginSample(s_ProfSort);
+
+            // A: mark visible + count per group (same inputs as CSCullFrustum)
+            SetAssetDataOnCS(cmd, KernelIndices.CullMark);   // asset buffers, deleted bits, cutouts, full format, _SplatCount
+            SetFrustumCullParams(cmd, localToWorld);
+            cmd.SetComputeBufferParam(cs, kMark, Props.VisibleMask, visibleMask);
+            cmd.SetComputeBufferParam(cs, kMark, Props.GroupCounts, groupCounts);
+            cmd.DispatchCompute(cs, kMark, groups, 1, 1);
+
+            // Scan: group offsets (with global base), global + per-object counts
+            cmd.SetComputeIntParam(cs, Props.NumGroups, groups);
+            cmd.SetComputeBufferParam(cs, kScan, Props.GroupCounts, groupCounts);
+            cmd.SetComputeBufferParam(cs, kScan, Props.GroupOffsets, groupOffsets);
+            cmd.SetComputeBufferParam(cs, kScan, Props.GlobalVisibleKeyCount, globalVisibleCount);
+            cmd.SetComputeBufferParam(cs, kScan, Props.VisibleKeyCount, m_GpuVisibleKeyCount);
+            cmd.DispatchCompute(cs, kScan, 1, 1, 1);
+
+            // D: keys + global indices + per-object list at the stable slots
+            cmd.SetComputeMatrixParam(cs, Props.MatrixMV, worldToCamera * localToWorld);
+            cmd.SetComputeIntParam(cs, Props.GlobalSplatOffset, globalOffset);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.SplatPos, m_GpuPosData);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.SplatChunks, m_GpuChunks);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.VisibleMask, visibleMask);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.GroupOffsets, groupOffsets);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.SplatSortDistances, dstDistances);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.SplatSortKeys, dstKeys);
+            cmd.SetComputeBufferParam(cs, kCompact, Props.VisibleSplatKeys, m_GpuVisibleSplatKeys);
+            cmd.DispatchCompute(cs, kCompact, groups, 1, 1);
+
+            // Per-object indirect args, exactly as DispatchFrustumCulling builds them
+            cmd.SetComputeBufferParam(cs, kArgs, Props.VisibleKeyCount, m_GpuVisibleKeyCount);
+            cmd.SetComputeBufferParam(cs, kArgs, Props.ArgsDispatchVisible, m_GpuArgsDispatchVisible);
+            cmd.SetComputeBufferParam(cs, kArgs, Props.ArgsDrawQuad, m_GpuArgsDrawQuad);
+            cmd.DispatchCompute(cs, kArgs, 1, 1, 1);
+
+            cmd.EndSample(s_ProfSort);
+
+            m_CullDataValid = true;
+            RequestCullDebugReadback(cmd, cam);
+        }
+
         void CalcDistancesInternal(CommandBuffer cmd, Camera cam, Matrix4x4 localToWorld,
             GraphicsBuffer dstDistances, GraphicsBuffer dstKeys, GraphicsBuffer globalVisibleCount,
             int offset, KernelMode mode)
@@ -789,6 +851,7 @@ namespace GaussianSplatting.Runtime
 
             cmd.BeginSample(s_ProfSort);
             cmd.SetComputeBufferParam(m_CSSplatUtilities, kernel, Props.SplatSortDistances, dstDistances);
+            if (!global) cmd.SetComputeIntParam(m_CSSplatUtilities, Props.GlobalSortKeyBits, 0);
             cmd.SetComputeBufferParam(m_CSSplatUtilities, kernel, Props.SplatSortKeys, sortKeys);
             cmd.SetComputeBufferParam(m_CSSplatUtilities, kernel, Props.SplatChunks, m_GpuChunks);
             cmd.SetComputeBufferParam(m_CSSplatUtilities, kernel, Props.SplatPos, m_GpuPosData);

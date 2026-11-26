@@ -13,6 +13,9 @@ namespace GaussianSplatting.Editor
         SerializedProperty m_PropGlobalSortNthFrame;
         SerializedProperty m_PropSortMode;
         SerializedProperty m_PropEnableFrustumCulling;
+        SerializedProperty m_PropRenderTargetPrecision;
+        SerializedProperty m_PropFFXSortKeyPrecision;
+        SerializedProperty m_PropStableCulling;
         SerializedProperty m_PropShaderSplats;
         SerializedProperty m_PropShaderComposite;
         SerializedProperty m_PropCSSplatUtilitiesRadix;
@@ -26,6 +29,9 @@ namespace GaussianSplatting.Editor
             m_PropGlobalSortNthFrame = serializedObject.FindProperty("m_GlobalSortNthFrame");
             m_PropSortMode = serializedObject.FindProperty("m_SortMode");
             m_PropEnableFrustumCulling = serializedObject.FindProperty("m_EnableFrustumCulling");
+            m_PropRenderTargetPrecision = serializedObject.FindProperty("m_RenderTargetPrecision");
+            m_PropFFXSortKeyPrecision = serializedObject.FindProperty("m_FFXSortKeyPrecision");
+            m_PropStableCulling = serializedObject.FindProperty("m_StableCulling");
             m_PropShaderSplats = serializedObject.FindProperty("m_GlobalSplatsShader");
             m_PropShaderComposite = serializedObject.FindProperty("m_GlobalCompositeShader");
             m_PropCSSplatUtilitiesRadix = serializedObject.FindProperty("m_CSSplatUtilitiesRadix");
@@ -41,6 +47,8 @@ namespace GaussianSplatting.Editor
 
             bool globalSort = m_PropRenderStrategy.enumValueIndex ==
                 (int)GaussianSplatGlobalSettings.SplatRenderStrategy.GlobalSort;
+            bool radixSort = m_PropSortMode.enumValueIndex ==
+                (int)GaussianSplatGlobalSettings.SortMode.Radix;
 
             using (new EditorGUI.DisabledScope(!globalSort))
             {
@@ -80,6 +88,48 @@ namespace GaussianSplatting.Editor
             }
 
             EditorGUILayout.PropertyField(m_PropEnableFrustumCulling);
+
+            if (globalSort){
+                EditorGUILayout.PropertyField(m_PropRenderTargetPrecision);
+                if (m_PropRenderTargetPrecision.enumValueIndex == 
+                (int)GaussianSplatGlobalSettings.RenderTargetPrecision.Balanced10Bit)
+                {
+                    EditorGUILayout.HelpBox(
+                        "10-bit precision increases draw speed at the cost of less accurate colors and brightness blending with the background",
+                        MessageType.Info
+                    );
+                } else if (m_PropRenderTargetPrecision.enumValueIndex ==
+                (int)GaussianSplatGlobalSettings.RenderTargetPrecision.Fastest8Bit)
+                {
+                    EditorGUILayout.HelpBox(
+                        "8-bit precision increases draw speed at the cost of less accurate colors, dirty effect, and brightness clamping",
+                        MessageType.Info
+                    );
+                }
+
+                if (!radixSort)
+                {
+                    EditorGUILayout.PropertyField(m_PropFFXSortKeyPrecision);
+
+                    if (m_PropFFXSortKeyPrecision.enumValueIndex != 2)
+                    {
+                        EditorGUILayout.HelpBox(
+                            "This option improves the performance for sorter bound scenarios. However, it could produce artifacts in very large scenes or unevenly splat distribution in a scene",
+                            MessageType.Info
+                        );
+                    }
+
+                    EditorGUILayout.PropertyField(m_PropStableCulling);
+
+                    if (m_PropStableCulling.boolValue)
+                    {
+                        EditorGUILayout.HelpBox(
+                            "Stable culling fixes sorting artifacts between very close splats (popping artifacts) at a small cost of performance",
+                            MessageType.Info
+                        );
+                    }
+                }
+            }
 
             EditorGUILayout.Space();
 

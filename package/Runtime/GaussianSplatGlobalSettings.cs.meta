@@ -3,7 +3,11 @@ guid: 89ceb9b68137bc346868a7f3a4f1bb01
 MonoImporter:
   externalObjects: {}
   serializedVersion: 2
-  defaultReferences: []
+  defaultReferences:
+  - m_GlobalSplatsShader: {fileID: 4800000, guid: 8833411f12726004ab00a4a188698543, type: 3}
+  - m_GlobalCompositeShader: {fileID: 4800000, guid: 7e184af7d01193a408eb916d8acafff9, type: 3}
+  - m_CSSplatUtilitiesRadix: {fileID: 7200000, guid: d3782c38649a44242adca982b28b498f, type: 3}
+  - m_CSSplatUtilitiesFFX: {fileID: 7200000, guid: 63439bdb6b3015e47950e93c75da2ff6, type: 3}
   executionOrder: 0
   icon: {instanceID: 0}
   userData: 

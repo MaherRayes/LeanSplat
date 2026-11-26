@@ -130,7 +130,13 @@ uint FfxLoadScanScratch(uint index) {
 // The number of threads to execute in parallel for each dispatch group
 #define FFX_PARALLELSORT_THREADGROUP_SIZE		    128
 
-// -------- Actual code
+#define FFX_SCAN_SEGMENT 16
+groupshared uint gs_FFX_PARALLELSORT_SegmentSums[FFX_PARALLELSORT_THREADGROUP_SIZE / FFX_SCAN_SEGMENT];
+
+uint FfxSelect4(uint4 v, uint i)
+{
+    return i == 0 ? v.x : (i == 1 ? v.y : (i == 2 ? v.z : v.w));
+}
 
 groupshared uint gs_FFX_PARALLELSORT_Histogram[FFX_PARALLELSORT_THREADGROUP_SIZE * FFX_PARALLELSORT_SORT_BIN_COUNT];
 void ffxParallelSortCountUInt(uint localID, uint groupID, uint ShiftBit) {
@@ -173,6 +179,7 @@ void ffxParallelSortCountUInt(uint localID, uint groupID, uint ShiftBit) {
         srcKeys[2] = FfxLoadKey(DataIndex + (FFX_PARALLELSORT_THREADGROUP_SIZE * 2));
         srcKeys[3] = FfxLoadKey(DataIndex + (FFX_PARALLELSORT_THREADGROUP_SIZE * 3));
         
+        [unroll]
         for (uint i = 0; i < FFX_PARALLELSORT_ELEMENTS_PER_THREAD; i++) {
             if (DataIndex < NumKeys) {
                 uint localKey = (srcKeys[i] >> ShiftBit) & 0xf;
@@ -197,14 +204,15 @@ void ffxParallelSortCountUInt(uint localID, uint groupID, uint ShiftBit) {
 
 groupshared uint gs_FFX_PARALLELSORT_LDSSums[FFX_PARALLELSORT_THREADGROUP_SIZE];
 uint ffxParallelSortThreadgroupReduce(uint localSum, uint localID) {
-    // No wave ops, do a stupidly slow emulation (should be possible to make it faster!)
-    //@TODO: not working correctly yet!
     gs_FFX_PARALLELSORT_LDSSums[localID] = localSum;
     GroupMemoryBarrierWithGroupSync();
-    uint reduced = 0;
-    for (uint i = 0; i < FFX_PARALLELSORT_THREADGROUP_SIZE; ++i)
-    reduced += gs_FFX_PARALLELSORT_LDSSums[i];
-    return reduced;
+    [unroll]
+    for (uint s = FFX_PARALLELSORT_THREADGROUP_SIZE / 2; s > 0; s >>= 1) {
+        if (localID < s)
+            gs_FFX_PARALLELSORT_LDSSums[localID] += gs_FFX_PARALLELSORT_LDSSums[localID + s];
+        GroupMemoryBarrierWithGroupSync();   // outside the if: every thread reaches it
+    }
+    return gs_FFX_PARALLELSORT_LDSSums[0];
 }
 
 void ffxParallelSortReduceCount(uint localID, uint groupID) {
@@ -237,15 +245,24 @@ void ffxParallelSortReduceCount(uint localID, uint groupID) {
 }
 
 uint ffxParallelSortBlockScanPrefix(uint localSum, uint localID) {
-    // No wave ops, do a stupidly slow emulation (should be possible to make it faster!)
-    //@TODO: not working correctly yet!
+    // exclusive prefix sum over 128 threads in two levels:
+    // inside my 16-wide segment (<= 15 reads) + totals of earlier segments (<= 7 reads)
     gs_FFX_PARALLELSORT_LDSSums[localID] = localSum;
     GroupMemoryBarrierWithGroupSync();
+
+    uint segment = localID / FFX_SCAN_SEGMENT;
     uint prefix = 0;
-    for (uint i = 0; i < localID; ++i) {
+    for (uint i = segment * FFX_SCAN_SEGMENT; i < localID; ++i)
         prefix += gs_FFX_PARALLELSORT_LDSSums[i];
-    }
+
+    // last thread of each segment publishes the segment total
+    if ((localID % FFX_SCAN_SEGMENT) == FFX_SCAN_SEGMENT - 1)
+        gs_FFX_PARALLELSORT_SegmentSums[segment] = prefix + localSum;
     GroupMemoryBarrierWithGroupSync();
+
+    for (uint s = 0; s < segment; ++s)
+        prefix += gs_FFX_PARALLELSORT_SegmentSums[s];
+    GroupMemoryBarrierWithGroupSync();   // LDSSums is overwritten by the next call: everyone must be done reading
     return prefix;
 }
 
@@ -348,25 +365,22 @@ void ffxParallelSortScatterUInt(uint localID, uint groupID, uint ShiftBit) {
         uint DataIndex = BlockIndex;
         
         // Pre-load the key values in order to hide some of the read latency
-        uint srcKeys[FFX_PARALLELSORT_ELEMENTS_PER_THREAD];
-        srcKeys[0] = FfxLoadKey(DataIndex);
-        srcKeys[1] = FfxLoadKey(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE);
-        srcKeys[2] = FfxLoadKey(DataIndex + (FFX_PARALLELSORT_THREADGROUP_SIZE * 2));
-        srcKeys[3] = FfxLoadKey(DataIndex + (FFX_PARALLELSORT_THREADGROUP_SIZE * 3));
-        
-        uint srcValues[FFX_PARALLELSORT_ELEMENTS_PER_THREAD];
-        srcValues[0] = FfxLoadPayload(DataIndex);
-        srcValues[1] = FfxLoadPayload(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE);
-        srcValues[2] = FfxLoadPayload(DataIndex + (FFX_PARALLELSORT_THREADGROUP_SIZE * 2));
-        srcValues[3] = FfxLoadPayload(DataIndex + (FFX_PARALLELSORT_THREADGROUP_SIZE * 3));
+        uint4 srcKeys4 = uint4(FfxLoadKey(DataIndex),
+                       FfxLoadKey(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE),
+                       FfxLoadKey(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE * 2),
+                       FfxLoadKey(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE * 3));
+        uint4 srcValues4 = uint4(FfxLoadPayload(DataIndex),
+                        FfxLoadPayload(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE),
+                        FfxLoadPayload(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE * 2),
+                        FfxLoadPayload(DataIndex + FFX_PARALLELSORT_THREADGROUP_SIZE * 3));
         
         for (int i = 0; i < FFX_PARALLELSORT_ELEMENTS_PER_THREAD; i++) {
             // Clear the local histogram
             if (localID < FFX_PARALLELSORT_SORT_BIN_COUNT)
             gs_FFX_PARALLELSORT_LocalHistogram[localID] = 0;
             
-            uint localKey = (DataIndex < NumKeys ? srcKeys[i] : 0xffffffff);
-            uint localValue = (DataIndex < NumKeys ? srcValues[i] : 0);
+            uint localKey = (DataIndex < NumKeys ? FfxSelect4(srcKeys4, (uint)i) : 0xffffffff);
+            uint localValue = (DataIndex < NumKeys ? FfxSelect4(srcValues4, (uint)i) : 0);
             
             // Sort the keys locally in LDS
             for (uint bitShift = 0; bitShift < FFX_PARALLELSORT_SORT_BITS_PER_PASS; bitShift += 2) {
@@ -429,13 +443,14 @@ void ffxParallelSortScatterUInt(uint localID, uint groupID, uint ShiftBit) {
             
             // Prefix histogram
             uint histogramLocalSum = localID < FFX_PARALLELSORT_SORT_BIN_COUNT ? gs_FFX_PARALLELSORT_LocalHistogram[localID] : 0;
-            // No wave ops, do a stupidly slow emulation (should be possible to make it faster!)
             //@TODO: not working correctly yet!
             gs_FFX_PARALLELSORT_LDSSums[localID] = histogramLocalSum;
             GroupMemoryBarrierWithGroupSync();
             uint histogramPrefixSum = 0;
-            for (uint hi = 0; hi < localID; ++hi)
-            histogramPrefixSum += gs_FFX_PARALLELSORT_LDSSums[hi];
+            // only threads 0-15 (one per bin) use the result, the others skip the loop
+            uint histogramEnd = localID < FFX_PARALLELSORT_SORT_BIN_COUNT ? localID : 0;
+            for (uint hi = 0; hi < histogramEnd; ++hi)
+                histogramPrefixSum += gs_FFX_PARALLELSORT_LDSSums[hi];
             GroupMemoryBarrierWithGroupSync();
             
             // Broadcast prefix-sum via LDS

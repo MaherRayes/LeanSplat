@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Diagnostics;
 using Unity.Profiling;
 using Unity.Profiling.LowLevel;
 using UnityEngine;
@@ -49,6 +50,7 @@ namespace GaussianSplatting.Runtime
 
         public static GaussianSplatRenderSystem instance => ms_Instance ??= new GaussianSplatRenderSystem();
         static GaussianSplatRenderSystem ms_Instance;
+        static float SplatColorScaleLowPrecision = 1.0f;
 
         readonly Dictionary<GaussianSplatRenderer, SplatBatchItem> m_Splats = new();
         readonly HashSet<Camera> m_CameraCommandBuffersDone = new();
@@ -92,7 +94,7 @@ namespace GaussianSplatting.Runtime
                         foreach (var cam in m_CameraCommandBuffersDone)
                         {
                             if (cam)
-                                cam.RemoveCommandBuffer(CameraEvent.BeforeForwardAlpha, m_CommandBuffer);
+                                cam.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha, m_CommandBuffer);
                         }
                     }
                     m_CameraCommandBuffersDone.Clear();
@@ -163,6 +165,38 @@ namespace GaussianSplatting.Runtime
                 });
             }
             return true;
+        }
+
+        private (float, float) SetupSortKeys(Camera cam, int bits)
+        {
+            if (bits == 32 || bits == 0)
+                return (0.0f, 0.0f);
+
+
+            Matrix4x4 worldToCamera = cam.worldToCameraMatrix;
+            worldToCamera.m20 *= -1;
+            worldToCamera.m21 *= -1;
+            worldToCamera.m22 *= -1;
+
+            float zMin = float.MaxValue, zMax = float.MinValue;
+            foreach (var kvp in m_ActiveSplats)
+            {
+                var gs = kvp.renderer;
+                Vector3 maxB = gs.asset.boundsMax, minB = gs.asset.boundsMin;
+                Matrix4x4 mv = worldToCamera * gs.transform.localToWorldMatrix;
+                for (int c = 0; c < 8; c++)
+                {
+                    var p = new Vector3((c & 1) != 0 ? maxB.x : minB.x,
+                                        (c & 2) != 0 ? maxB.y : minB.y,
+                                        (c & 4) != 0 ? maxB.z : minB.z);
+                    float z = mv.MultiplyPoint3x4(p).z;
+                    zMin = Mathf.Min(zMin, z);
+                    zMax = Mathf.Max(zMax, z);
+                }
+            }
+            float scale = ((1u << bits) - 1u) / Mathf.Max(zMax - zMin, 1e-4f);
+
+            return (scale, -zMin);
         }
 
         // ReSharper disable once MemberCanBePrivate.Global - used by HDRP/URP features that are not always compiled
@@ -305,8 +339,10 @@ namespace GaussianSplatting.Runtime
                                             : m_GlobalSettings.CSSplatUtilitiesFFX;
 
             bool useCulling = m_GlobalSettings.m_EnableFrustumCulling;
+            bool stableCulling = m_GlobalSettings.m_StableCulling && resolvedSortMode == SortMode.FFX;
 
-            bool recreatedGlobalBuffers = m_GlobalRenderer.EnsureCapacity(m_TotalSplatCount, resolvedSortMode, splatUtilities);
+            int sortKeysBits = resolvedSortMode == SortMode.FFX ? (int)m_GlobalSettings.m_FFXSortKeyPrecision : 32;
+            bool recreatedGlobalBuffers = m_GlobalRenderer.EnsureCapacity(m_TotalSplatCount, sortKeysBits, m_GlobalSettings.m_StableCulling, resolvedSortMode, splatUtilities);
             bool localCullDataValid = true;
 
             foreach (var kvp in m_ActiveSplats)
@@ -316,6 +352,9 @@ namespace GaussianSplatting.Runtime
                 gs.EnsureMaterials();
                 localCullDataValid &= gs.HasValidCullData;
             }
+
+            var (sortKeysScale, sortKeysOffset) = SetupSortKeys(cam, sortKeysBits);
+            m_GlobalRenderer.SetupSortKeys(cmb, sortKeysBits, sortKeysScale, sortKeysOffset);
 
             bool regularSortFrame = m_GlobalRenderer.m_FrameCounter % m_GlobalSettings.m_GlobalSortNthFrame == 0;
             bool leavingCulling = !useCulling && m_GlobalRenderer.HasValidCullData;
@@ -335,9 +374,18 @@ namespace GaussianSplatting.Runtime
 
                 if (refreshCulling)
                 {
-                    gs.DispatchFrustumCulling(cmb, matrix, cam);
-                    gs.CalcDistancesVisibleGlobal(cmb, cam, matrix, m_GlobalRenderer.sortDistances,
-                        m_GlobalRenderer.sortkeys, m_GlobalRenderer.visibleCount, kvp.offset);
+                    if (stableCulling)
+                    {
+                        gs.CalcDistancesVisibleGlobalStable(cmb, cam, matrix, m_GlobalRenderer.sortDistances,
+                            m_GlobalRenderer.sortkeys, m_GlobalRenderer.visibleCount, kvp.offset,
+                            m_GlobalRenderer.VisibleMask, m_GlobalRenderer.GroupCounts, m_GlobalRenderer.GroupOffsets);
+                    }
+                    else
+                    {
+                        gs.DispatchFrustumCulling(cmb, matrix, cam);
+                        gs.CalcDistancesVisibleGlobal(cmb, cam, matrix, m_GlobalRenderer.sortDistances,
+                            m_GlobalRenderer.sortkeys, m_GlobalRenderer.visibleCount, kvp.offset);
+                    }
                 }
                 else if (refreshFullSort)
                 {
@@ -371,6 +419,17 @@ namespace GaussianSplatting.Runtime
             mpb.SetBuffer(GaussianSplatRenderer.Props.OrderBuffer, m_GlobalRenderer.sortkeys);
             mpb.SetInteger(GaussianSplatRenderer.Props.SplatCount, m_TotalSplatCount);
 
+            //Set the blending mode for the precision optimization
+            bool frontToBack = m_GlobalSettings.m_RenderTargetPrecision == RenderTargetPrecision.Original16Bit;
+            displayMat.SetFloat(GaussianSplatRenderer.Props.GlobalShaderSrcBlend, frontToBack ? 8 : 1);
+            displayMat.SetFloat(GaussianSplatRenderer.Props.GlobalShaderDstBlend, frontToBack ? 1 : 10);
+            // Supply arguments for the precision optimization
+            mpb.SetInteger(GaussianSplatRenderer.Props.GlobalShaderSplatsBackToFront, frontToBack ? 0 : 1);
+            mpb.SetInteger(GaussianSplatRenderer.Props.SplatCount, useCulling ? 0 : m_TotalSplatCount);
+            mpb.SetBuffer(GaussianSplatRenderer.Props.ArgsDispatchVisible, m_GlobalRenderer.drawArgs);
+            mpb.SetFloat("_SplatColorScale", frontToBack ? 1 : SplatColorScaleLowPrecision);
+            matComposite.SetFloat("_SplatColorScale", frontToBack ? 1 : SplatColorScaleLowPrecision);
+
             cmb.BeginSample(s_ProfDraw);
             if (useCulling)
                 cmb.DrawProceduralIndirect(m_GlobalRenderer.indexBuffer, Matrix4x4.identity, displayMat, 0,
@@ -390,7 +449,7 @@ namespace GaussianSplatting.Runtime
             m_CommandBuffer ??= new CommandBuffer { name = "RenderGaussianSplats" };
             if (GraphicsSettings.currentRenderPipeline == null && cam != null && !m_CameraCommandBuffersDone.Contains(cam))
             {
-                cam.AddCommandBuffer(CameraEvent.BeforeForwardAlpha, m_CommandBuffer);
+                cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha, m_CommandBuffer);
                 m_CameraCommandBuffersDone.Add(cam);
             }
 
@@ -406,28 +465,68 @@ namespace GaussianSplatting.Runtime
 
             InitialClearCmdBuffer(cam);
 
-            m_CommandBuffer.GetTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT, -1, -1, 0, FilterMode.Point, GraphicsFormat.R16G16B16A16_SFloat);
-            m_CommandBuffer.SetRenderTarget(GaussianSplatRenderer.Props.GaussianSplatRT, BuiltinRenderTextureType.CurrentActive);
-            m_CommandBuffer.ClearRenderTarget(RTClearFlags.Color, new Color(0, 0, 0, 0), 0, 0);
+            // effective precision: low-precision modes only exist in the GlobalSort draw path
+            var precision = RenderTargetPrecision.Original16Bit;
+            if (m_GlobalSettings != null &&
+                m_GlobalSettings.m_RenderStrategy == SplatRenderStrategy.GlobalSort)
+                precision = m_GlobalSettings.m_RenderTargetPrecision;
 
-            // We only need this to determine whether we're rendering into backbuffer or not. However, detection this
-            // way only works in BiRP so only do it here.
+            // 10-bit needs the composite material for the prefill; without it, fall back to 8-bit
+            bool balancedRT = precision == RenderTargetPrecision.Balanced10Bit && m_GlobalSettings.EnsureMaterials();
+            if (precision == RenderTargetPrecision.Balanced10Bit && !balancedRT)
+                precision = RenderTargetPrecision.Fastest8Bit;
+
+            bool msaaTarget = cam.targetTexture != null
+                ? cam.targetTexture.antiAliasing > 1
+                : cam.allowMSAA && QualitySettings.antiAliasing > 1;
+            bool needsSceneCopy = balancedRT && (msaaTarget || (cam.targetTexture == null && !cam.allowHDR));
+
+            GraphicsFormat renderTargetFormat = precision  switch{
+                RenderTargetPrecision.Fastest8Bit   => GraphicsFormat.R8G8B8A8_UNorm,
+                RenderTargetPrecision.Balanced10Bit => GraphicsFormat.A2B10G10R10_UNormPack32,
+                _                                   => GraphicsFormat.R16G16B16A16_SFloat
+            };
+
             m_CommandBuffer.SetGlobalTexture(GaussianSplatRenderer.Props.CameraTargetTexture, BuiltinRenderTextureType.CameraTarget);
+
+            if(needsSceneCopy)
+            {
+                // 1. copy the current camera image (works for screen, HDR buffer and MSAA)
+                m_CommandBuffer.GetTemporaryRT(GaussianSplatRenderer.Props.GlobalShaderBackgroundCopy, -1, -1, 0, FilterMode.Point, GraphicsFormat.R16G16B16A16_SFloat);
+                m_CommandBuffer.Blit(BuiltinRenderTextureType.CurrentActive, GaussianSplatRenderer.Props.GlobalShaderBackgroundCopy);
+                // 2. Blit switched the active target to the copy: switch back so the next line picks up the camera's depth again
+                m_CommandBuffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            } else if (balancedRT){
+                m_CommandBuffer.SetGlobalTexture(GaussianSplatRenderer.Props.GlobalShaderBackgroundCopy, BuiltinRenderTextureType.CameraTarget);
+            }
+
+            m_CommandBuffer.GetTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT, -1, -1, 0, FilterMode.Point, renderTargetFormat);
+            m_CommandBuffer.SetRenderTarget(GaussianSplatRenderer.Props.GaussianSplatRT, BuiltinRenderTextureType.CurrentActive);
+
+            if (balancedRT)
+                m_CommandBuffer.DrawProcedural(Matrix4x4.identity, m_GlobalSettings.GlobalCompositeMaterial, 2, MeshTopology.Triangles, 3, 1);
+            else
+                m_CommandBuffer.ClearRenderTarget(RTClearFlags.Color, new Color(0,0,0,0), 0, 0);
 
             // add sorting, view calc and drawing commands for each splat object
             Material matComposite = SortAndRenderSplats(cam, m_CommandBuffer);
             if (matComposite == null)
             {
                 m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT);
+                if (needsSceneCopy)
+                    m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GlobalShaderBackgroundCopy);
                 return;
             }
 
             // compose
             m_CommandBuffer.BeginSample(s_ProfCompose);
             m_CommandBuffer.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            m_CommandBuffer.DrawProcedural(Matrix4x4.identity, matComposite, 0, MeshTopology.Triangles, 3, 1);
+            m_CommandBuffer.DrawProcedural(Matrix4x4.identity, matComposite, balancedRT ? 1 : 0, MeshTopology.Triangles, 3, 1);
             m_CommandBuffer.EndSample(s_ProfCompose);
+
             m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GaussianSplatRT);
+            if (needsSceneCopy)
+                m_CommandBuffer.ReleaseTemporaryRT(GaussianSplatRenderer.Props.GlobalShaderBackgroundCopy);
         }
     }
 }

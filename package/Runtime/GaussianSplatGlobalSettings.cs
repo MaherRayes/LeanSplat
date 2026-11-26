@@ -17,6 +17,20 @@ namespace GaussianSplatting.Runtime
             FFX
         }
 
+        public enum RenderTargetPrecision
+        {
+            Original16Bit,
+            Balanced10Bit,
+            Fastest8Bit
+        }
+
+        public enum FFXSortKeyPrecision
+        {
+            Original32Bit = 32,
+            Balanced24Bit = 24,
+            Fastest16Bit = 16
+        }
+
         public SplatRenderStrategy m_RenderStrategy = SplatRenderStrategy.PerObject;
 
         [Min(1)]
@@ -26,6 +40,12 @@ namespace GaussianSplatting.Runtime
 
         [Header("Optimization")]
         public bool m_EnableFrustumCulling = true;
+
+        public RenderTargetPrecision m_RenderTargetPrecision = RenderTargetPrecision.Original16Bit;
+
+        public FFXSortKeyPrecision m_FFXSortKeyPrecision = FFXSortKeyPrecision.Original32Bit;
+
+        public bool m_StableCulling = false;
 
         [Header("Global Sort Materials")]
         [SerializeField] Shader m_GlobalSplatsShader;
@@ -94,8 +114,6 @@ namespace GaussianSplatting.Runtime
         {
             GaussianSplatRenderSystem.instance.m_GlobalRenderer.ResetSorter();
         }
-
-        //public static SortMode ResolveSortMode(SortMode requested) => isRadixSupported ? requested : SortMode.FFX;
 
     }
 }
