@@ -1,6 +1,6 @@
-# Unity Gaussian Splatting – Global Sorting, FFX, Frustum Culling and WebGPU Optimizations
+# LeanSplat – Global Sorting, FFX, Frustum Culling and WebGPU Optimizations
 
-This repository is an extended version of [Aras Pranckevičius' UnityGaussianSplatting plugin](https://github.com/aras-p/UnityGaussianSplatting).
+This repository is an extended version of [Aras Pranckevičius' UnityGaussianSplatting plugin](https://github.com/aras-p/UnityGaussianSplatting) v1.1.1.
 
 It adds global rendering for multiple Gaussian splats, an FFX sorting option, WebGPU support, GPU frustum culling and a set of optimizations aimed at weaker GPUs and web builds.
 
