@@ -1,13 +1,13 @@
 {
-  "author": "Aras Pranckevicius",
+  "author": "Maher Rayes",
   "dependencies": { "com.unity.burst": "1.8.8", "com.unity.collections": "2.1.4", "com.unity.mathematics": "1.2.6" },
-  "description": "3D Gaussian Splatting rendering and tools",
-  "displayName": "Gaussian Splatting",
+  "description": "Gaussian splatting for Unity, optimized for WebGPU builds. Based on UnityGaussianSplatting v1.1.1 by Aras Pranckevicius.",
+  "displayName": "LeanSplat",
   "keywords": [ "unity" ],
   "license": "MIT",
-  "name": "org.nesnausk.gaussian-splatting",
-  "repository": "github:aras-p/UnityGaussianSplatting",
-  "unity": "2022.3",
+  "name": "com.maherrayes.leansplat",
+  "repository": "github:maherrayes/LeanSplat",
+  "unity": "6000.4",
   "unityRelease": "7f1",
-  "version": "1.1.1"
+  "version": "1.0.0"
 }
